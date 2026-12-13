@@ -21,15 +21,17 @@
 # Step 1.14c-2 adds turning them on and off, and the check at each start that
 # turns them off when an update has moved the image's Mesa.
 #
-# The drivers come from RPM Fusion's own server if it still has that build,
-# and otherwise from RPM Fusion's Koji, which keeps every build: RPM Fusion's
-# mirrors keep only the newest, and an installed Lumen is often a little
-# behind. Whatever the source, rpmkeys checks the package against RPM Fusion's
-# key alone, in an rpm database of its own. The package may only hold files in
-# its driver folders, its ld.so.conf.d file and its licence and documents.
+# The drivers come from RPM Fusion's own server, its updates and then its
+# release, found in their folder listings. It keeps only its newest build, so
+# when the image's Mesa is older or newer than RPM Fusion's, there is nothing
+# to fetch until they meet again; RPM Fusion's Koji, which keeps every build,
+# refuses anonymous downloads (401, image run 49130673673). rpmkeys checks the
+# package against RPM Fusion's key alone, in an rpm database of its own. The
+# package may only hold files in its driver folders, its ld.so.conf.d file and
+# its licence and documents.
 #
 # Exits 0 when it worked, 1 on an error, 2 on a usage error, and 3 when RPM
-# Fusion has no build of the image's Mesa version yet.
+# Fusion has no build of the image's Mesa version.
 
 import gettext
 import json
@@ -47,14 +49,11 @@ import multilib  # noqa: E402  The image's copy of image/multilib.py.
 _ = gettext.translation("lumen", fallback=True).gettext
 
 KEY = "/usr/share/pki/lumen/RPM-GPG-KEY-rpmfusion-free-fedora-2020"
-# The short key ID that RPM Fusion's Koji files signed copies under: the end of
-# the key's fingerprint, E9A4 91A3 DE24 7814 E7E0 67EA E06F 8ECD D651 FF2E.
-KEY_ID = "d651ff2e"
+# Its fingerprint is E9A4 91A3 DE24 7814 E7E0 67EA E06F 8ECD D651 FF2E
+# (test_video_codecs.py checks it).
 MESA = "mesa-dri-drivers"
-SOURCE = "mesa-freeworld"
 PACKAGE = "mesa-va-drivers-freeworld"
 SERVER = "https://download1.rpmfusion.org/free/fedora"
-KOJI = "https://koji.rpmfusion.org/kojifiles/packages"
 # Where the package's files may go. Anything else in it stops the fetch.
 ALLOWED = ("/usr/lib64/dri-freeworld", "/usr/lib/dri-freeworld", "/etc/ld.so.conf.d",
            "/usr/share/licenses", "/usr/share/doc", "/usr/lib/.build-id")
@@ -104,20 +103,28 @@ def target():
     return rpm("--eval", "%{fedora}").strip(), rpm("--eval", "%{dist}").strip()
 
 
-def releases(listing, dist):
-    """The releases for DIST, newest first, in a Koji version folder's listing (Apache's index page)."""
-    found = set(re.findall(r'href="([0-9][^"/]*' + re.escape(dist) + r')/"', listing))
-    return sorted(found, key=release_key, reverse=True)
+def folders(fedora):
+    """RPM Fusion's server folders that can hold the package: its updates first, then its release.
+
+    RPM Fusion's x86_64 repositories carry the 32-bit packages too, as Fedora's do.
+    """
+    letter = PACKAGE[0]
+    return [f"{SERVER}/updates/{fedora}/x86_64/{letter}/",
+            f"{SERVER}/releases/{fedora}/Everything/x86_64/os/Packages/{letter}/"]
 
 
-def sources(version, release, arch, fedora):
-    """Where to look for the package, in order: RPM Fusion's server, then its Koji (koji_urls)."""
-    file = f"{PACKAGE}-{version}-{release}.{arch}.rpm"
-    # RPM Fusion's x86_64 repositories carry the 32-bit packages too, as Fedora's do.
-    return ([f"{SERVER}/updates/{fedora}/x86_64/{PACKAGE[0]}/{file}",
-             f"{SERVER}/releases/{fedora}/Everything/x86_64/os/Packages/{PACKAGE[0]}/{file}"],
-            multilib.koji_urls(f"{SOURCE}-{version}-{release}.src.rpm", KEY_ID, PACKAGE,
-                               f"{version}-{release}", arch, koji=KOJI))
+def builds(listing, base_url):
+    """{(version, release, arch): url} of the package in a folder listing (Apache's index page)."""
+    pattern = r'href="(' + re.escape(PACKAGE) + r'-([^-"/]+)-([^-"/]+)\.(x86_64|i686)\.rpm)"'
+    return {(version, release, arch): base_url + file
+            for file, version, release, arch in re.findall(pattern, listing)}
+
+
+def choose(found, version, dist, arches):
+    """The newest release of VERSION for DIST that FOUND has for every one of ARCHES, or None."""
+    releases = {r for v, r, a in found if v == version and r.endswith(dist)}
+    complete = [r for r in releases if all((version, r, arch) in found for arch in arches)]
+    return max(complete, key=release_key) if complete else None
 
 
 def allowed(path):
@@ -155,44 +162,39 @@ def fetch(dest):
     version, mesa_release, arches = image_mesa()
     fedora, dist = target()
     with tempfile.TemporaryDirectory(prefix="lumen-video-codecs-") as work:
+        found, read = {}, 0
         listing = os.path.join(work, "listing.html")
-        url = f"{KOJI}/{SOURCE}/{version}/"
-        found = []
-        if multilib.download(url, listing):
-            with open(listing, encoding="utf-8", errors="replace") as f:
-                found = releases(f.read(), dist)
-        elif not multilib.download(f"{KOJI}/{SOURCE}/", listing):
-            # Not even the package's folder: the Koji is down or has moved,
-            # which mustn't pass for a build that doesn't exist yet.
-            raise Error(_("RPM Fusion's Koji can't be read at {url}.").format(url=f"{KOJI}/{SOURCE}/"))
-        if not found:
-            raise NotYet(_("RPM Fusion has no build of its video drivers for Mesa {version} on Fedora {fedora} "
-                           "yet ({url}). It usually follows Fedora's Mesa within days.").format(
-                               version=version, fedora=fedora, url=url))
-        release = found[0]
+        for url in folders(fedora):
+            if multilib.download(url, listing):
+                read += 1
+                with open(listing, encoding="utf-8", errors="replace") as f:
+                    found.update(builds(f.read(), url))
+        if not read:
+            # An unreadable server mustn't pass for a build that isn't there.
+            raise Error(_("RPM Fusion's server can't be read at {urls}.").format(urls=", ".join(folders(fedora))))
+        release = choose(found, version, dist, arches)
+        if release is None:
+            others = sorted({f"{v}-{r}" for v, r, _a in found if r.endswith(dist)}) or [_("none")]
+            raise NotYet(_("RPM Fusion has no build of its video drivers for Mesa {version} on Fedora {fedora}: "
+                           "its server has {others}. It keeps only its newest build, so this works while the "
+                           "image's Mesa and RPM Fusion's are the same version.").format(
+                               version=version, fedora=fedora, others=", ".join(others)))
         print(_("The image has Mesa {version}-{mesa_release} ({arches}); RPM Fusion's build is "
-                "{source}-{version}-{release}.").format(version=version, mesa_release=mesa_release,
-                                                         arches=", ".join(arches), source=SOURCE,
-                                                         release=release), flush=True)
+                "{package}-{version}-{release}.").format(version=version, mesa_release=mesa_release,
+                                                          arches=", ".join(arches), package=PACKAGE,
+                                                          release=release), flush=True)
         db = os.path.join(work, "rpmdb")
         os.mkdir(db)
         subprocess.run(["rpmkeys", "--dbpath", db, "--import", KEY], check=True)
-        record = {"mesa": f"{version}-{mesa_release}", "build": f"{SOURCE}-{version}-{release}",
+        record = {"mesa": f"{version}-{mesa_release}", "build": f"{PACKAGE}-{version}-{release}",
                   "packages": {}, "libgallium": {}}
         packages = []
         for arch in arches:
-            server, koji = sources(version, release, arch, fedora)
             spec = f"{PACKAGE}-{version}-{release}.{arch}"
+            source = found[(version, release, arch)]
             path = os.path.join(work, f"{spec}.rpm")
-            source = next((u for u in server if multilib.download(u, path)), None)
-            if source is None:
-                print(_("RPM Fusion's server no longer has {spec}; downloading it from its Koji.").format(
-                    spec=spec), flush=True)
-                source = multilib.from_koji(koji, path, spec)
-                if source is None:
-                    raise Error(_("RPM Fusion has {build}, but neither its server nor its Koji has {spec} "
-                                  "({urls}).").format(build=record["build"], spec=spec,
-                                                      urls=", ".join(server + list(koji))))
+            if not multilib.download(source, path):
+                raise Error(_("{url} can't be downloaded.").format(url=source))
             try:
                 multilib.verify(path, db)
             except multilib.MultilibError as e:
@@ -234,8 +236,7 @@ def status():
     version, release, arches = image_mesa()
     print(_("Mesa in this image: {version}-{release} ({arches})").format(
         version=version, release=release, arches=", ".join(arches)))
-    print(_("RPM Fusion's video drivers it needs: {package} {version}, from {source}").format(
-        package=PACKAGE, version=version, source=SOURCE))
+    print(_("RPM Fusion's video drivers it needs: {package} {version}").format(package=PACKAGE, version=version))
 
 
 def main(argv):

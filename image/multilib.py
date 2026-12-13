@@ -42,8 +42,8 @@
 #                                                   (image/gaming/check-gaming.sh)
 #
 # The image carries a copy as /usr/libexec/lumen/multilib.py, for
-# lumen-video-codecs, which fetches RPM Fusion's builds from its Koji the same
-# way (step 1.14c, ADR 0025).
+# lumen-video-codecs, which downloads and checks RPM Fusion's builds with it
+# (step 1.14c, ADR 0025).
 
 import configparser
 import glob

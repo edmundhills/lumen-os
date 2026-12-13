@@ -46,11 +46,14 @@ def load():
 
 codecs = load()
 
-LISTING = """<html><body><h1>Index of /kojifiles/packages/mesa-freeworld/26.2.5</h1>
-<a href="?C=N;O=D">Name</a> <a href="/kojifiles/packages/mesa-freeworld/">Parent Directory</a>
-<a href="1.fc44/">1.fc44/</a> <a href="1.fc45/">1.fc45/</a> <a href="2.fc45/">2.fc45/</a>
-<a href="10.fc45/">10.fc45/</a> <a href="1.fc46/">1.fc46/</a> <a href="1.fc45.1/">1.fc45.1/</a>
-</body></html>"""
+UPDATES = "https://download1.rpmfusion.org/free/fedora/updates/45/x86_64/m/"
+RELEASE = "https://download1.rpmfusion.org/free/fedora/releases/45/Everything/x86_64/os/Packages/m/"
+
+
+def listing(*files):
+    """A folder listing of RPM Fusion's server, as Apache writes it."""
+    rows = "".join(f'<tr><td><a href="{f}">{f}</a></td><td>2026-12-10 08:12</td></tr>\n' for f in files)
+    return f'<html><body><h1>Index of /free/fedora</h1><table><tr><th><a href="?C=N;O=D">Name</a></th></tr>\n{rows}</table>'
 
 
 class Key(unittest.TestCase):
@@ -58,31 +61,37 @@ class Key(unittest.TestCase):
         self.assertEqual(fingerprint(KEY.read_text()), FINGERPRINT)
         self.assertEqual(hashlib.sha256(KEY.read_bytes()).hexdigest(), KEY_SHA256)
 
-    def test_koji_files_its_signed_copies_under_the_end_of_the_fingerprint(self):
-        self.assertEqual(codecs.KEY_ID, FINGERPRINT[-8:].lower())
+    def test_the_key_the_command_reads_is_the_one_in_the_overlay(self):
         self.assertEqual(codecs.KEY, "/" + str(KEY.relative_to(HERE / "overlay")))
 
 
 class Builds(unittest.TestCase):
-    def test_the_newest_release_for_this_fedora(self):
-        self.assertEqual(codecs.releases(LISTING, ".fc45"), ["10.fc45", "2.fc45", "1.fc45"])
-        self.assertEqual(codecs.releases('<a href="1.fc45/">x</a> <a href="1.1.fc45/">y</a>', ".fc45"),
-                         ["1.1.fc45", "1.fc45"])
-        self.assertEqual(codecs.releases(LISTING, ".fc47"), [])
+    def test_rpm_fusions_updates_then_its_release(self):
+        self.assertEqual(codecs.folders("45"), [UPDATES, RELEASE])
 
-    def test_releases_sort_as_numbers(self):
+    def test_reads_the_package_from_a_listing(self):
+        page = listing("mesa-va-drivers-freeworld-26.2.5-1.fc45.x86_64.rpm",
+                       "mesa-va-drivers-freeworld-26.2.5-1.fc45.i686.rpm",
+                       "mesa-vdpau-drivers-freeworld-26.2.5-1.fc45.x86_64.rpm", "mpv-0.40.0-3.fc45.x86_64.rpm")
+        self.assertEqual(codecs.builds(page, UPDATES), {
+            ("26.2.5", "1.fc45", "x86_64"): UPDATES + "mesa-va-drivers-freeworld-26.2.5-1.fc45.x86_64.rpm",
+            ("26.2.5", "1.fc45", "i686"): UPDATES + "mesa-va-drivers-freeworld-26.2.5-1.fc45.i686.rpm"})
+
+    def test_the_newest_release_of_the_images_version_with_every_architecture(self):
+        found = {(v, r, a): "url" for v, r, a in [
+            ("26.2.5", "1.fc45", "x86_64"), ("26.2.5", "1.fc45", "i686"),
+            ("26.2.5", "2.fc45", "x86_64"), ("26.2.5", "10.fc45", "x86_64"), ("26.2.5", "10.fc45", "i686"),
+            ("26.2.6", "1.fc45", "x86_64"), ("26.2.5", "1.fc44", "x86_64")]}
+        self.assertEqual(codecs.choose(found, "26.2.5", ".fc45", ["x86_64"]), "10.fc45")
+        self.assertEqual(codecs.choose(found, "26.2.5", ".fc45", ["i686", "x86_64"]), "10.fc45")
+        del found[("26.2.5", "10.fc45", "i686")]
+        self.assertEqual(codecs.choose(found, "26.2.5", ".fc45", ["i686", "x86_64"]), "1.fc45")
+        self.assertIsNone(codecs.choose(found, "26.2.4", ".fc45", ["x86_64"]))
+        self.assertIsNone(codecs.choose(found, "26.2.5", ".fc47", ["x86_64"]))
+
+    def test_releases_sort_as_rpm_sorts_them(self):
         self.assertEqual(sorted(["1.fc45", "1.1.fc45", "10.fc45", "2.fc45"], key=codecs.release_key),
                          ["1.fc45", "1.1.fc45", "2.fc45", "10.fc45"])
-
-    def test_rpm_fusions_server_first_then_its_koji(self):
-        server, koji = codecs.sources("26.2.5", "1.fc45", "i686", "45")
-        file = "mesa-va-drivers-freeworld-26.2.5-1.fc45.i686.rpm"
-        self.assertEqual(server, [
-            f"https://download1.rpmfusion.org/free/fedora/updates/45/x86_64/m/{file}",
-            f"https://download1.rpmfusion.org/free/fedora/releases/45/Everything/x86_64/os/Packages/m/{file}"])
-        base = "https://koji.rpmfusion.org/kojifiles/packages/mesa-freeworld/26.2.5/1.fc45"
-        self.assertEqual(koji, (f"{base}/data/signed/d651ff2e/i686/{file}", f"{base}/i686/{file}",
-                                f"{base}/data/sigcache/d651ff2e/i686/{file}.sig"))
 
 
 class Files(unittest.TestCase):
@@ -228,71 +237,58 @@ echo /usr/lib64/dri-freeworld >%{{buildroot}}/etc/ld.so.conf.d/mesa-freeworld-x8
             record = codecs.fetch(str(dest))
         return dest, record, asked
 
-    def listing(self):
-        return {f"{codecs.KOJI}/mesa-freeworld/26.2.5/": LISTING.replace("10.fc45", "0.fc45")
-                .replace("2.fc45", "0.1.fc45")}
+    FILE = "mesa-va-drivers-freeworld-26.2.5-1.fc45.x86_64.rpm"
 
-    def urls(self):
-        return codecs.sources(self.VERSION, self.RELEASE, "x86_64", "45")
+    def listings(self, folder=UPDATES):
+        """RPM Fusion's server with the build in FOLDER, and newer ones of other versions."""
+        page = listing(self.FILE, "mesa-va-drivers-freeworld-26.2.6-1.fc45.x86_64.rpm")
+        return {UPDATES: page if folder == UPDATES else listing("mesa-va-drivers-freeworld-26.2.7-1.fc45.x86_64.rpm"),
+                RELEASE: page if folder == RELEASE else listing()}
 
-    def test_from_rpm_fusions_server(self):
-        server, _koji = self.urls()
-        dest, record, asked = self.fetch({**self.listing(), server[0]: self.good})
+    def test_from_rpm_fusions_updates(self):
+        dest, record, asked = self.fetch({**self.listings(), UPDATES + self.FILE: self.good})
         self.assertEqual((dest / "usr/lib64/dri-freeworld/radeonsi_drv_video.so").read_text(), "driver\n")
         self.assertEqual((dest / "usr/lib64/dri-freeworld/libgallium-26.2.5.so").read_text(), "gallium\n")
         self.assertTrue((dest / "etc/ld.so.conf.d/mesa-freeworld-x86_64.conf").is_file())
         self.assertEqual(record, json.loads((dest / codecs.RECORD).read_text()))
-        self.assertEqual(record["build"], "mesa-freeworld-26.2.5-1.fc45")
-        self.assertEqual(record["packages"], {"x86_64": server[0]})
+        self.assertEqual(record["build"], "mesa-va-drivers-freeworld-26.2.5-1.fc45")
+        self.assertEqual(record["packages"], {"x86_64": UPDATES + self.FILE})
         self.assertEqual(record["libgallium"], {"x86_64": "libgallium-26.2.5.so"})
-        self.assertNotIn(server[1], asked)
+        self.assertEqual(asked, [UPDATES, RELEASE, UPDATES + self.FILE])
 
-    def test_from_koji_when_the_server_has_moved_on(self):
-        _server, koji = self.urls()
-        dest, record, _asked = self.fetch({**self.listing(), koji[0]: self.good})
-        self.assertEqual(record["packages"], {"x86_64": koji[0]})
+    def test_from_rpm_fusions_release_when_the_updates_have_moved_on(self):
+        dest, record, _asked = self.fetch({**self.listings(RELEASE), RELEASE + self.FILE: self.good})
+        self.assertEqual(record["packages"], {"x86_64": RELEASE + self.FILE})
         self.assertTrue((dest / "usr/lib64/dri-freeworld/radeonsi_drv_video.so").is_file())
 
     def test_rpm_fusions_key_alone_decides(self):
-        server, _koji = self.urls()
-        with self.assertRaisesRegex(codecs.Error, "isn't signed with RPM Fusion's key"):
-            self.fetch({**self.listing(), server[0]: self.stranger})
-        with self.assertRaisesRegex(codecs.Error, "isn't signed with RPM Fusion's key"):
-            self.fetch({**self.listing(), server[0]: self.unsigned})
+        for package in (self.stranger, self.unsigned):
+            with self.subTest(package.name), self.assertRaisesRegex(codecs.Error, "isn't signed with RPM Fusion's key"):
+                self.fetch({**self.listings(), UPDATES + self.FILE: package})
 
     def test_files_outside_the_driver_folders_stop_it(self):
-        server, _koji = self.urls()
         with self.assertRaisesRegex(codecs.Error, "outside its driver folders: /usr/bin/vainfo"):
-            self.fetch({**self.listing(), server[0]: self.evil})
+            self.fetch({**self.listings(), UPDATES + self.FILE: self.evil})
 
     def test_another_mesas_libgallium_stops_it(self):
-        server, _koji = self.urls()
         with self.assertRaisesRegex(codecs.Error, "libgallium-26.2.4.so, not libgallium-26.2.5.so"):
-            self.fetch({**self.listing(), server[0]: self.stale})
+            self.fetch({**self.listings(), UPDATES + self.FILE: self.stale})
 
-    def test_no_build_for_this_fedora_yet(self):
-        with self.assertRaisesRegex(codecs.NotYet, "no build of its video drivers for Mesa 26.2.5 on Fedora 45"):
-            self.fetch({f"{codecs.KOJI}/mesa-freeworld/26.2.5/": LISTING.replace(".fc45", ".fc44")})
-        # No folder for this Mesa version, but the package's folder is there.
-        with self.assertRaises(codecs.NotYet):
-            self.fetch({f"{codecs.KOJI}/mesa-freeworld/": "<html></html>"})
+    def test_no_build_of_the_images_mesa(self):
+        with self.assertRaisesRegex(codecs.NotYet, "no build of its video drivers for Mesa 26.2.5 on Fedora 45: "
+                                                   "its server has 26.2.7-1.fc45"):
+            self.fetch({UPDATES: listing("mesa-va-drivers-freeworld-26.2.7-1.fc45.x86_64.rpm"), RELEASE: listing()})
+        # The server is there but has no such package at all.
+        with self.assertRaisesRegex(codecs.NotYet, "its server has none"):
+            self.fetch({UPDATES: listing(), RELEASE: listing()})
 
-    def test_a_koji_it_cant_read_isnt_taken_for_no_build(self):
-        with self.assertRaisesRegex(codecs.Error, "Koji can't be read"):
+    def test_a_server_it_cant_read_isnt_taken_for_no_build(self):
+        with self.assertRaisesRegex(codecs.Error, "RPM Fusion's server can't be read"):
             self.fetch({})
 
-    def test_the_build_joined_with_its_signature_header_when_koji_pruned_the_copy(self):
-        _server, koji = self.urls()
-        signed = self.good.read_bytes()
-        size = multilib.header_size(signed, multilib.LEAD_SIZE)
-        dest, record, _asked = self.fetch({
-            **self.listing(), koji[1]: self.unsigned, koji[2]: signed[multilib.LEAD_SIZE:multilib.LEAD_SIZE + size]})
-        self.assertEqual(record["packages"], {"x86_64": koji[1]})
-        self.assertTrue((dest / "usr/lib64/dri-freeworld/radeonsi_drv_video.so").is_file())
-
-    def test_a_build_neither_source_has(self):
-        with self.assertRaisesRegex(codecs.Error, "neither its server nor its Koji"):
-            self.fetch(self.listing())
+    def test_a_listed_file_that_cant_be_downloaded(self):
+        with self.assertRaisesRegex(codecs.Error, "can't be downloaded"):
+            self.fetch(self.listings())
 
 
 if __name__ == "__main__":
