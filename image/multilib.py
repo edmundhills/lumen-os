@@ -40,6 +40,10 @@
 #                                                   whose twin is at another
 #                                                   version; exit 1 if any
 #                                                   (image/gaming/check-gaming.sh)
+#
+# The image carries a copy as /usr/libexec/lumen/multilib.py, for
+# lumen-video-codecs, which fetches RPM Fusion's builds from its Koji the same
+# way (step 1.14c, ADR 0025).
 
 import configparser
 import glob
@@ -147,15 +151,16 @@ def koji_url(sourcerpm, key, name, evr, arch="i686"):
     return koji_urls(sourcerpm, key, name, evr, arch)[0]
 
 
-def koji_urls(sourcerpm, key, name, evr, arch="i686"):
-    """Where Koji keeps a build: (the copy signed with KEY, the file as built, its signature header for KEY).
+def koji_urls(sourcerpm, key, name, evr, arch="i686", koji=KOJI):
+    """Where a Koji keeps a build: (the copy signed with KEY, the file as built, its signature header for KEY).
 
-    Koji's pathinfo: signed(), rpm() and sighdr(). Fedora's koji-gc prunes the
-    signed copies of builds that newer ones have replaced, but keeps the file
-    as built and the signature header, from which Koji writes the copy again.
+    Koji's pathinfo: signed(), rpm() and sighdr(), under KOJI, the packages
+    folder of Fedora's Koji by default. Fedora's koji-gc prunes the signed
+    copies of builds that newer ones have replaced, but keeps the file as built
+    and the signature header, from which Koji writes the copy again.
     """
     source, version, release = source_nvr(sourcerpm)
-    base = f"{KOJI}/{source}/{version}/{release}"
+    base = f"{koji}/{source}/{version}/{release}"
     file = f"{name}-{version_release(evr)}.{arch}.rpm"
     return (f"{base}/data/signed/{key}/{arch}/{file}", f"{base}/{arch}/{file}",
             f"{base}/data/sigcache/{key}/{arch}/{file}.sig")
@@ -222,20 +227,30 @@ def fetch(name, evr, dest, arch="i686", twin=None):
     sourcerpm, signature = subprocess.run(
         ["rpm", "--query", "--queryformat", "%{SOURCERPM}\n%{RSAHEADER:pgpsig}\n", twin],
         check=True, capture_output=True, text=True).stdout.splitlines()[:2]
-    signed, built, sighdr = koji_urls(sourcerpm, key_id(signature), name, evr, arch)
-    path = os.path.join(dest, signed.rsplit("/", 1)[1])
-    print(f"The mirrors don't have {spec}; downloading it from Koji: {signed}", flush=True)
+    urls = koji_urls(sourcerpm, key_id(signature), name, evr, arch)
+    path = os.path.join(dest, urls[0].rsplit("/", 1)[1])
+    print(f"The mirrors don't have {spec}; downloading it from Koji: {urls[0]}", flush=True)
+    if not from_koji(urls, path, spec):
+        raise MultilibError(f"{spec}, at the version of {twin} in the image, is neither in the mirrors "
+                            f"nor on Koji ({urls[0]}, or {urls[1]} with {urls[2]})")
+    return path
+
+
+def from_koji(urls, path, spec):
+    """Download a build from Koji to PATH: its signed copy, or the file as built joined with its signature header.
+
+    URLS is koji_urls()'s answer. Returns False if Koji has neither. Nothing
+    is checked here: verify() checks the signature after.
+    """
+    signed, built, sighdr = urls
     if download(signed, path):
-        return path
-    # Koji has pruned the signed copy: put it back together from the file as
-    # built and its signature header. verify() checks the signature after.
+        return True
     print(f"Koji has no signed copy of {spec} any more; joining the build {built} "
           f"with its signature header {sighdr}", flush=True)
     parts = path + ".built", path + ".sig"
     try:
         if not (download(built, parts[0]) and download(sighdr, parts[1])):
-            raise MultilibError(f"{spec}, at the version of {twin} in the image, is neither in the mirrors "
-                                f"nor on Koji ({signed}, or {built} with {sighdr})")
+            return False
         with open(parts[0], "rb") as f, open(parts[1], "rb") as g:
             data = splice_signature(f.read(), g.read())
     finally:
@@ -244,7 +259,7 @@ def fetch(name, evr, dest, arch="i686", twin=None):
                 os.remove(part)
     with open(path, "wb") as f:
         f.write(data)
-    return path
+    return True
 
 
 def import_keys():
@@ -269,9 +284,14 @@ def import_keys():
     return keys
 
 
-def verify(path):
-    """Stop unless PATH carries a signature by a key rpm trusts: rpm passes an unsigned package on its digests alone."""
-    check = subprocess.run(["rpmkeys", "--checksig", path], capture_output=True, text=True)
+def verify(path, dbpath=None):
+    """Stop unless PATH carries a signature by a key rpm trusts: rpm passes an unsigned package on its digests alone.
+
+    DBPATH is an rpm database of its own, holding only the keys to trust, as
+    lumen-video-codecs uses for RPM Fusion's; by default, the system's.
+    """
+    where = [] if dbpath is None else ["--dbpath", str(dbpath)]
+    check = subprocess.run(["rpmkeys", *where, "--checksig", path], capture_output=True, text=True)
     if check.returncode != 0 or "signatures ok" not in check.stdout.lower():
         raise MultilibError(f"{os.path.basename(path)} fails its signature check: {check.stdout.strip()}")
 

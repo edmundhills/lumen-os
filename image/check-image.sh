@@ -439,6 +439,27 @@ windows_apps() {
   python3 "$here/windows_apps.py" check /
 }
 
+# lumen-video-codecs can fetch RPM Fusion's video drivers for the image's Mesa
+# (step 1.14c-1, ADR 0025, decision 4): the image's copy of multilib.py is this
+# checkout's, the tools it runs are there, and it can say which Mesa the
+# image has. Downloading needs a network, which the build's checks don't use:
+# CI runs `fetch` in a step of its own.
+video_codecs() {
+  local tool status=0
+  if ! cmp -s -- "$here/multilib.py" /usr/libexec/lumen/multilib.py; then
+    printf '/usr/libexec/lumen/multilib.py is missing or differs from image/multilib.py\n'
+    status=1
+  fi
+  for tool in rpm rpmkeys rpm2archive; do
+    if ! command -v "$tool" >/dev/null; then
+      printf '%s is missing\n' "$tool"
+      status=1
+    fi
+  done
+  /usr/libexec/lumen-video-codecs status || status=1
+  return "$status"
+}
+
 check "Overlay files are in place, owned and writable only by root" overlay_files
 check "Units that Lumen's presets enable are enabled" enabled_units
 check "Fedora's updaters and countme ping are masked" masked_units
@@ -457,6 +478,7 @@ check "Wine's ntsync driver loads at every start" ntsync
 check "Bottles, Firefox and Haruna come from Flathub after the first start, through flatpak preinstall" first_boot_apps
 check ".exe and .msi files open in Bottles" windows_apps
 check "Video thumbnails come from Flathub's codecs, in a sandbox" video_thumbnails
+check "RPM Fusion's video drivers for the image's Mesa can be fetched on request" video_codecs
 
 printf '\nPassed: %d   Failed: %d\n' "$passes" "$failures"
 ((failures == 0))

@@ -91,6 +91,12 @@ RUN --mount=type=bind,source=image/overlay,target=/run/lumen/overlay \
     && systemctl mask rpm-ostreed-automatic.timer bootc-fetch-apply-updates.timer \
         rpm-ostree-countme.timer
 
+# lumen-video-codecs, in the overlay, fetches RPM Fusion's video drivers on a
+# user's request with the image's copy of image/multilib.py, which knows how
+# to get a build from a Koji (step 1.14c, ADR 0025, decision 4).
+RUN --mount=type=bind,source=image/multilib.py,target=/run/lumen/multilib.py \
+    install -D --mode=0644 /run/lumen/multilib.py /usr/libexec/lumen/multilib.py
+
 # Windows programs and installers open in Bottles, until Lumen's own dialog in
 # Phase 7: Bottles goes first for their types in Plasma's vendor list of
 # default apps, which keeps anything Fedora puts there (image/windows_apps.py,

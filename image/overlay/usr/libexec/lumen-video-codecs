@@ -1,0 +1,259 @@
+#!/usr/bin/python3
+# SPDX-FileCopyrightText: 2026 Lumen OS contributors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# RPM Fusion's video drivers, which decode and encode H.264, HEVC and VC-1 on
+# AMD graphics through Mesa: Lumen's image leaves them out, and each machine
+# whose user opts in downloads them itself (step 1.14c,
+# docs/decisions/0025-codecs.md, decision 4). Steam's hardware encoding on AMD
+# needs them; Flatpak apps have their own.
+#
+# Usage:
+#   lumen-video-codecs status     say which Mesa the image has, which is the
+#                                 build of RPM Fusion's drivers it needs
+#   lumen-video-codecs fetch DIR  download RPM Fusion's mesa-va-drivers-freeworld
+#                                 at exactly the image's Mesa version, for each
+#                                 architecture the image has Mesa for, check its
+#                                 signature with RPM Fusion's key, and unpack it
+#                                 into DIR, which must not exist yet
+#
+# Step 1.14c-2 adds turning them on and off, and the check at each start that
+# turns them off when an update has moved the image's Mesa.
+#
+# The drivers come from RPM Fusion's own server if it still has that build,
+# and otherwise from RPM Fusion's Koji, which keeps every build: RPM Fusion's
+# mirrors keep only the newest, and an installed Lumen is often a little
+# behind. Whatever the source, rpmkeys checks the package against RPM Fusion's
+# key alone, in an rpm database of its own. The package may only hold files in
+# its driver folders, its ld.so.conf.d file and its licence and documents.
+#
+# Exits 0 when it worked, 1 on an error, 2 on a usage error, and 3 when RPM
+# Fusion has no build of the image's Mesa version yet.
+
+import gettext
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+sys.dont_write_bytecode = True  # /usr is read-only on an installed system.
+sys.path.insert(0, "/usr/libexec/lumen")
+import multilib  # noqa: E402  The image's copy of image/multilib.py.
+
+_ = gettext.translation("lumen", fallback=True).gettext
+
+KEY = "/usr/share/pki/lumen/RPM-GPG-KEY-rpmfusion-free-fedora-2020"
+# The short key ID that RPM Fusion's Koji files signed copies under: the end of
+# the key's fingerprint, E9A4 91A3 DE24 7814 E7E0 67EA E06F 8ECD D651 FF2E.
+KEY_ID = "d651ff2e"
+MESA = "mesa-dri-drivers"
+SOURCE = "mesa-freeworld"
+PACKAGE = "mesa-va-drivers-freeworld"
+SERVER = "https://download1.rpmfusion.org/free/fedora"
+KOJI = "https://koji.rpmfusion.org/kojifiles/packages"
+# Where the package's files may go. Anything else in it stops the fetch.
+ALLOWED = ("/usr/lib64/dri-freeworld", "/usr/lib/dri-freeworld", "/etc/ld.so.conf.d",
+           "/usr/share/licenses", "/usr/share/doc", "/usr/lib/.build-id")
+# The record of a fetch, in DIR.
+RECORD = "lumen-video-codecs.json"
+
+
+class Error(Exception):
+    pass
+
+
+class NotYet(Error):
+    """RPM Fusion has no build of the image's Mesa version."""
+
+
+def rpm(*args):
+    return subprocess.run(["rpm", *args], check=True, capture_output=True, text=True).stdout
+
+
+def image_mesa():
+    """(version, release, [arches]) of the image's Mesa, every architecture at one version."""
+    try:
+        out = rpm("--query", "--queryformat", "%{VERSION} %{RELEASE} %{ARCH}\n", MESA)
+    except subprocess.CalledProcessError:
+        raise Error(_("This system has no Mesa ({package} isn't installed).").format(package=MESA)) from None
+    builds = sorted(set(tuple(line.split()) for line in out.splitlines() if line.strip()))
+    versions = {(version, release) for version, release, _arch in builds}
+    if len(versions) != 1:
+        raise Error(_("The system has more than one Mesa: {builds}.").format(
+            builds=", ".join(" ".join(b) for b in builds)))
+    (version, release), = versions
+    return version, release, sorted(arch for *_vr, arch in builds)
+
+
+def release_key(release):
+    """Sort key for releases such as 1.fc45, 2.fc45 and 1.1.fc45, as rpm compares them.
+
+    rpm compares runs of digits as numbers and runs of letters as text, and a
+    number is newer than text in the same place, so 1.1.fc45 is newer than
+    1.fc45.
+    """
+    return [(1, int(part), "") if part.isdigit() else (0, 0, part) for part in re.findall(r"[0-9]+|[a-zA-Z]+", release)]
+
+
+def target():
+    """(Fedora release, dist tag) of the system: ('45', '.fc45')."""
+    return rpm("--eval", "%{fedora}").strip(), rpm("--eval", "%{dist}").strip()
+
+
+def releases(listing, dist):
+    """The releases for DIST, newest first, in a Koji version folder's listing (Apache's index page)."""
+    found = set(re.findall(r'href="([0-9][^"/]*' + re.escape(dist) + r')/"', listing))
+    return sorted(found, key=release_key, reverse=True)
+
+
+def sources(version, release, arch, fedora):
+    """Where to look for the package, in order: RPM Fusion's server, then its Koji (koji_urls)."""
+    file = f"{PACKAGE}-{version}-{release}.{arch}.rpm"
+    # RPM Fusion's x86_64 repositories carry the 32-bit packages too, as Fedora's do.
+    return ([f"{SERVER}/updates/{fedora}/x86_64/{PACKAGE[0]}/{file}",
+             f"{SERVER}/releases/{fedora}/Everything/x86_64/os/Packages/{PACKAGE[0]}/{file}"],
+            multilib.koji_urls(f"{SOURCE}-{version}-{release}.src.rpm", KEY_ID, PACKAGE,
+                               f"{version}-{release}", arch, koji=KOJI))
+
+
+def allowed(path):
+    return ".." not in path.split("/") and any(path == a or path.startswith(a + "/") for a in ALLOWED)
+
+
+def check_files(path):
+    """Stop unless every file the package holds is in ALLOWED."""
+    files = rpm("--query", "--package", "--nosignature", "--list", path).splitlines()
+    outside = [f for f in files if f and not allowed(f)]
+    if outside:
+        raise Error(_("{file} holds files outside its driver folders: {files}").format(
+            file=os.path.basename(path), files=", ".join(outside[:10])))
+    return files
+
+
+def unpack(path, dest):
+    """Unpack the package's files into DEST, except build IDs, refusing anything that would land outside it."""
+    archive = path + ".tar"
+    with open(path, "rb") as src, open(archive, "wb") as out:
+        subprocess.run(["rpm2archive", "--nocompression", "-"], stdin=src, stdout=out, check=True)
+    with tarfile.open(archive) as tar:
+        members = [m for m in tar.getmembers() if not m.name.lstrip("./").startswith("usr/lib/.build-id")]
+        tar.extractall(dest, members=members, filter="data")
+    os.remove(archive)
+
+
+def fetch(dest):
+    """Download, check and unpack RPM Fusion's drivers for the image's Mesa into DEST; return the record."""
+    if os.path.exists(dest):
+        raise Error(_("{dir} already exists. Give a folder that doesn't exist yet.").format(dir=dest))
+    version, mesa_release, arches = image_mesa()
+    fedora, dist = target()
+    with tempfile.TemporaryDirectory(prefix="lumen-video-codecs-") as work:
+        listing = os.path.join(work, "listing.html")
+        url = f"{KOJI}/{SOURCE}/{version}/"
+        found = []
+        if multilib.download(url, listing):
+            with open(listing, encoding="utf-8", errors="replace") as f:
+                found = releases(f.read(), dist)
+        if not found:
+            raise NotYet(_("RPM Fusion has no build of its video drivers for Mesa {version} on Fedora {fedora} "
+                           "yet ({url}). It usually follows Fedora's Mesa within days.").format(
+                               version=version, fedora=fedora, url=url))
+        release = found[0]
+        print(_("The image has Mesa {version}-{mesa_release} ({arches}); RPM Fusion's build is "
+                "{source}-{version}-{release}.").format(version=version, mesa_release=mesa_release,
+                                                         arches=", ".join(arches), source=SOURCE,
+                                                         release=release), flush=True)
+        db = os.path.join(work, "rpmdb")
+        os.mkdir(db)
+        subprocess.run(["rpmkeys", "--dbpath", db, "--import", KEY], check=True)
+        record = {"mesa": f"{version}-{mesa_release}", "build": f"{SOURCE}-{version}-{release}",
+                  "packages": {}, "libgallium": {}}
+        packages = []
+        for arch in arches:
+            server, koji = sources(version, release, arch, fedora)
+            spec = f"{PACKAGE}-{version}-{release}.{arch}"
+            path = os.path.join(work, f"{spec}.rpm")
+            source = next((u for u in server if multilib.download(u, path)), None)
+            if source is None:
+                print(_("RPM Fusion's server no longer has {spec}; downloading it from its Koji.").format(
+                    spec=spec), flush=True)
+                if not multilib.from_koji(koji, path, spec):
+                    raise Error(_("RPM Fusion has {build}, but neither its server nor its Koji has {spec} "
+                                  "({urls}).").format(build=record["build"], spec=spec,
+                                                      urls=", ".join(server + list(koji))))
+                source = koji[0]
+            try:
+                multilib.verify(path, db)
+            except multilib.MultilibError as e:
+                raise Error(_("{error}: it isn't signed with RPM Fusion's key ({key}).").format(
+                    error=e, key=KEY)) from None
+            nevra = rpm("--query", "--package", "--nosignature", "--queryformat",
+                        "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}", path)
+            if nevra != spec:
+                raise Error(_("{url} holds {nevra}, not {spec}.").format(url=source, nevra=nevra, spec=spec))
+            check_files(path)
+            packages.append(path)
+            record["packages"][arch] = source
+        os.makedirs(dest)
+        for path in packages:
+            unpack(path, dest)
+    # The download's own libgallium must be the image's version: the drivers'
+    # Mesa replaces the image's for every program once they are turned on.
+    for arch in arches:
+        lib = "lib64" if arch == "x86_64" else "lib"
+        folder = os.path.join(dest, "usr", lib, "dri-freeworld")
+        drivers = sorted(f for f in os.listdir(folder) if f.endswith("_drv_video.so")) if os.path.isdir(folder) else []
+        if not drivers:
+            raise Error(_("RPM Fusion's {arch} package has no video drivers in /usr/{lib}/dri-freeworld.").format(
+                arch=arch, lib=lib))
+        gallium = sorted(f for f in os.listdir(folder) if f.startswith("libgallium-"))
+        if gallium and gallium != [f"libgallium-{version}.so"]:
+            raise Error(_("RPM Fusion's {arch} package has {found}, not libgallium-{version}.so.").format(
+                arch=arch, found=", ".join(gallium), version=version))
+        record["libgallium"][arch] = gallium[0] if gallium else None
+        print(_("{arch}: {drivers} in /usr/{lib}/dri-freeworld").format(
+            arch=arch, drivers=", ".join(drivers + gallium), lib=lib), flush=True)
+    with open(os.path.join(dest, RECORD), "w", encoding="utf-8") as f:
+        json.dump(record, f, indent=2)
+        f.write("\n")
+    return record
+
+
+def status():
+    version, release, arches = image_mesa()
+    print(_("Mesa in this image: {version}-{release} ({arches})").format(
+        version=version, release=release, arches=", ".join(arches)))
+    print(_("RPM Fusion's video drivers it needs: {package} {version}, from {source}").format(
+        package=PACKAGE, version=version, source=SOURCE))
+
+
+def main(argv):
+    usage = _("Usage: lumen-video-codecs status | fetch DIR")
+    try:
+        if argv[1:] == ["status"]:
+            status()
+            return 0
+        if len(argv) == 3 and argv[1] == "fetch":
+            fetch(argv[2])
+            print(_("RPM Fusion's video drivers for this image's Mesa are in {dir}.").format(dir=argv[2]))
+            return 0
+    except NotYet as e:
+        print(e, file=sys.stderr)
+        return 3
+    except (Error, multilib.MultilibError) as e:
+        print(e, file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError as e:
+        print(_("{command} failed with exit status {status}.").format(
+            command=" ".join(map(str, e.cmd)), status=e.returncode), file=sys.stderr)
+        return 1
+    print(usage, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

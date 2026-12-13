@@ -283,6 +283,40 @@ jobs:
               --query --all --queryformat '%{ARCH}\n' | grep -cx i686 || true)"
           } >>"$GITHUB_STEP_SUMMARY"
 
+      # lumen-video-codecs fetches RPM Fusion's video drivers at exactly the
+      # image's Mesa, on a user's request (step 1.14c-1, ADR 0025, decision 4):
+      # run it in the image just built, with the runner's network, which the
+      # build's own checks don't have. The gaming edition has 32-bit Mesa too.
+      # It fails on a wrong signature, files outside the driver folders, or
+      # another Mesa's libgallium. When RPM Fusion has no build of the image's
+      # Mesa yet (exit status 3), it says so and goes on. Builds of main
+      # publish whatever this step says: the drivers are an opt-in, and
+      # RPM Fusion being down mustn't hold the image back.
+      - name: Fetch RPM Fusion's video drivers
+        if: inputs.edition == 'lumen' || inputs.edition == 'gaming'
+        continue-on-error: ${{ inputs.publish }}
+        run: |
+          out=$RUNNER_TEMP/video-codecs log=$RUNNER_TEMP/video-codecs.log status=0
+          sudo podman run --rm --pull=never --volume "$RUNNER_TEMP:/out" \
+            --entrypoint /usr/libexec/lumen-video-codecs "$LOCAL_IMAGE" fetch /out/video-codecs \
+            2>&1 | tee "$log" || status=$?
+          {
+            printf "### RPM Fusion's video drivers for %s\n\n" "$IMAGE"
+            printf '```text\n'
+            cat "$log"
+            if [[ -d $out ]]; then
+              cat "$out/lumen-video-codecs.json"
+              (cd "$out" && find . -type f | sort)
+            fi
+            printf '```\n'
+          } >>"$GITHUB_STEP_SUMMARY"
+          sudo rm -rf "$out"
+          if ((status == 3)); then
+            printf "::warning::RPM Fusion has no build of its video drivers for this image's Mesa yet.\n"
+          elif ((status != 0)); then
+            exit "$status"
+          fi
+
       # Read the newest build of the edition on ghcr.io, as users would,
       # without logging in. Re-chunking keeps its layer plan once it is
       # re-chunked itself, and the next step measures the update from it.
