@@ -334,6 +334,132 @@ same_plasma_release() {
 }
 
 printf 'Lumen image checks\n'
+# Wine's ntsync driver loads at every start (step 1.13): a modules-load.d file
+# names it, and the image's kernel has it.
+ntsync() {
+  local file=/usr/lib/modules-load.d/lumen-ntsync.conf dir status=0
+  if ! grep -qx ntsync "$file"; then
+    printf '%s does not name ntsync\n' "$file"
+    status=1
+  fi
+  for dir in /usr/lib/modules/*/; do
+    if ! find "$dir" -name 'ntsync.ko*' | grep -q . && ! grep -qs '/ntsync\.ko$' "$dir/modules.builtin"; then
+      printf 'The kernel in %s has no ntsync module\n' "$dir"
+      status=1
+    fi
+  done
+  return "$status"
+}
+
+# Bottles, Firefox and Haruna come on first boot (steps 1.13 and 1.14a):
+# Flatpak can preinstall, the preinstall list names them, Flathub becomes a
+# system remote on first use, and Lumen's timer is the only unit that runs
+# `flatpak preinstall`. Kinoite's Firefox RPM is gone, with nothing left
+# naming it as a default app.
+first_boot_apps() {
+  local status=0 flathub=() others app
+  if ! flatpak preinstall --help >/dev/null 2>&1; then
+    printf "Flatpak %s has no 'flatpak preinstall', which came in 1.17\n" "$(flatpak --version)"
+    status=1
+  fi
+  for app in com.usebottles.bottles org.mozilla.firefox org.kde.haruna org.freedesktop.Platform; do
+    if ! grep -qxF "[Flatpak Preinstall $app]" /usr/share/flatpak/preinstall.d/lumen.preinstall; then
+      printf "/usr/share/flatpak/preinstall.d/lumen.preinstall doesn't name %s\n" "$app"
+      status=1
+    fi
+  done
+  # The RPM browser is gone, and nothing still names it as a default app.
+  if [[ -e /usr/share/applications/firefox.desktop ]]; then
+    printf "Kinoite's Firefox is still in the image\n"
+    status=1
+  fi
+  if grep -rlsE '(^|[=;[:space:]])firefox\.desktop' /etc/xdg /usr/share/kde-settings /usr/share/applications/*mimeapps.list; then
+    printf 'These files still name firefox.desktop, which is gone\n'
+    status=1
+  fi
+  # A .flatpakrepo in a remotes.d folder becomes a remote when Flatpak first
+  # runs; Flathub's must not be filtered.
+  mapfile -t flathub < <(grep -lxF 'Url=https://dl.flathub.org/repo/' /usr/share/flatpak/remotes.d/*.flatpakrepo \
+    /etc/flatpak/remotes.d/*.flatpakrepo 2>/dev/null)
+  if ((${#flathub[@]} == 0)); then
+    printf 'No remotes.d file sets up Flathub. The .flatpakrepo files in the image:\n'
+    find /usr/share/flatpak /etc/flatpak -name '*.flatpakrepo' -exec grep -H -E '^(Title|Url|Filter)=' {} + 2>&1
+    status=1
+  elif grep -H '^Filter=' "${flathub[@]}"; then
+    printf 'Flathub is filtered\n'
+    status=1
+  fi
+  others=$(grep -rlsF 'flatpak preinstall' /usr/lib/systemd/system /usr/lib/systemd/user /etc/systemd |
+    grep -v '/lumen-flatpak-preinstall\.service$')
+  if [[ -n $others ]]; then
+    printf 'Other units run flatpak preinstall too: %s\n' "$others"
+    status=1
+  fi
+  return "$status"
+}
+
+# Video thumbnails come from Lumen's thumbnailer, with Flathub's codecs in a
+# sandbox (step 1.14b, ADR 0025): ffmpegthumbs, which KDE's previews would
+# prefer, is gone; those previews run freedesktop thumbnailers; Lumen's names
+# its program; and Flatpak can run a runtime sandboxed.
+video_thumbnails() {
+  local status=0 entry=/usr/share/thumbnailers/lumen-video.thumbnailer kio=()
+  if rpm --query --quiet ffmpegthumbs || compgen -G '/usr/lib64/qt6/plugins/kf6/thumbcreator/ffmpegthumbs*' >/dev/null; then
+    printf 'ffmpegthumbs is still in the image, and KDE would use it before Lumen'"'"'s thumbnailer\n'
+    status=1
+  fi
+  mapfile -t kio < <(find /usr/lib64 -maxdepth 1 -name 'libKF6KIOGui.so.6.*' -type f)
+  # Qt 6 keeps a QStringLiteral's text in UTF-16, so the library holds the
+  # category KIO gives freedesktop thumbnailers in that form.
+  if ((${#kio[@]} == 0)) || ! python3 -c '
+import sys
+word = "standardthumbnailer"
+data = open(sys.argv[1], "rb").read()
+sys.exit(0 if word.encode() in data or word.encode("utf-16-le") in data else 1)
+' "${kio[0]}"; then
+    printf "KDE's previews (libKF6KIOGui) don't run freedesktop thumbnailers\n"
+    status=1
+  fi
+  if ! grep -qxF 'Exec=/usr/libexec/lumen-video-thumbnailer %s %i %o' "$entry"; then
+    printf '%s does not run /usr/libexec/lumen-video-thumbnailer\n' "$entry"
+    status=1
+  fi
+  if ! flatpak run --help 2>&1 | grep -q -- '--sandbox'; then
+    printf "flatpak run has no --sandbox\n"
+    status=1
+  fi
+  return "$status"
+}
+
+# .exe and .msi files open in Bottles (step 1.13): for every type
+# shared-mime-info gives them, Plasma's vendor list, as the lumen stage left
+# it, puts Bottles first, and no list Plasma reads before it says otherwise
+# (image/windows_apps.py).
+windows_apps() {
+  python3 "$here/windows_apps.py" check /
+}
+
+# lumen-video-codecs can fetch RPM Fusion's video drivers for the image's Mesa
+# (step 1.14c-1, ADR 0025, decision 4): the image's copy of multilib.py is this
+# checkout's, the tools it runs are there, and it can say which Mesa the
+# image has. Downloading needs a network, which the build's checks don't use:
+# CI runs `fetch` in a step of its own.
+video_codecs() {
+  local tool status=0
+  if ! cmp -s -- "$here/multilib.py" /usr/libexec/lumen/multilib.py; then
+    printf '/usr/libexec/lumen/multilib.py is missing or differs from image/multilib.py\n'
+    status=1
+  fi
+  for tool in rpm rpmkeys rpm2archive; do
+    if ! command -v "$tool" >/dev/null; then
+      printf '%s is missing\n' "$tool"
+      status=1
+    fi
+  done
+  /usr/libexec/lumen-video-codecs status || status=1
+  return "$status"
+}
+
 check "Overlay files are in place, owned and writable only by root" overlay_files
 check "Units that Lumen's presets enable are enabled" enabled_units
 check "Fedora's updaters and countme ping are masked" masked_units
@@ -348,6 +474,11 @@ check "Power modes use Lumen's tuned profiles, which don't run bootc" tuned_prof
 check "bootc install follows the image with its signatures checked" signed_installs
 check "mcelog, which supports no recent AMD processor, skips itself on one" mcelog_on_amd
 check "KWin and Plasma are the same release" same_plasma_release
+check "Wine's ntsync driver loads at every start" ntsync
+check "Bottles, Firefox and Haruna come from Flathub after the first start, through flatpak preinstall" first_boot_apps
+check ".exe and .msi files open in Bottles" windows_apps
+check "Video thumbnails come from Flathub's codecs, in a sandbox" video_thumbnails
+check "RPM Fusion's video drivers for the image's Mesa can be fetched on request" video_codecs
 
 printf '\nPassed: %d   Failed: %d\n' "$passes" "$failures"
 ((failures == 0))

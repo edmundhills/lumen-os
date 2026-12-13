@@ -45,7 +45,8 @@ class LayerHints(unittest.TestCase):
 
     def add_build_state(self):
         for path in ("usr/share/rpm/rpmdb.sqlite", "usr/lib/sysimage/libdnf5/system.toml",
-                     "usr/lib/fontconfig/cache/3830d5c3ddfd5cd38a049b759396e72e-le64.cache-9"):
+                     "usr/lib/fontconfig/cache/3830d5c3ddfd5cd38a049b759396e72e-le64.cache-9",
+                     "usr/libexec/lumen/multilib.py"):
             self.add(self.root, path)
 
     def test_marks_os_release_and_the_overlay_files(self):
@@ -64,6 +65,7 @@ class LayerHints(unittest.TestCase):
             ("usr/lib/sysimage/libdnf5/system.toml", "user.component", b"lumen-build-state"),
             ("usr/lib/fontconfig/cache/3830d5c3ddfd5cd38a049b759396e72e-le64.cache-9", "user.component",
              b"lumen-build-state"),
+            ("usr/libexec/lumen/multilib.py", "user.component", b"lumen-overlay"),
             ("etc/xdg/kdeglobals", "user.component", b"lumen-overlay"),
             ("usr/lib/systemd/system/lumen-home-snapshots.service", "user.component", b"lumen-overlay"),
         ])

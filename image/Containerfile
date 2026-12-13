@@ -45,11 +45,19 @@ FROM quay.io/fedora-ostree-desktops/kinoite:45@sha256:6ac3e1125686dcc9e6e1ec1658
 
 # Install and remove packages. packages.py stops the build if the manifest
 # doesn't match the base image, or if dnf removes a package it doesn't list.
-# Then remove what dnf leaves behind: its lock in /run, and its cache, repo
-# state, log and ldconfig's cache in /var. bootc fills /var only on the first
-# install, so the image keeps nothing there that systemd-tmpfiles doesn't
-# create, and bootc container lint warns about anything else. Kinoite's own
-# /var holds only /var/tmp.
+# Then remove what dnf leaves behind: its cache, repo state, log and
+# ldconfig's cache in /var. bootc fills /var only on the first install, so the
+# image keeps nothing there that systemd-tmpfiles doesn't create, and bootc
+# container lint warns about anything else. Kinoite's own /var holds only
+# /var/tmp.
+#
+# And remove whatever appeared in /run, which only exists at runtime: dnf's
+# lock, and what the packages' scripts make there, which systemd-tmpfiles and
+# the services make at boot. bootc container lint rejects content there. The
+# step names each entry and the package that owns it. When Fedora's updates
+# have moved past the pinned base, the packages Lumen installs can bring newer
+# builds of Kinoite's own, and Plasma Login Manager's scripts then leave
+# /run/plasmalogin (steps 1.10a and 1.14c-1).
 #
 # Only the two files this step reads are mounted. Podman reuses a step only if
 # what it mounts is unchanged, so mounting all of image/ would rerun dnf (about
@@ -63,8 +71,15 @@ FROM quay.io/fedora-ostree-desktops/kinoite:45@sha256:6ac3e1125686dcc9e6e1ec1658
 # that runs Python, and for image/check-image.sh.
 RUN --mount=type=bind,source=image/packages.py,target=/run/lumen/packages.py \
     --mount=type=bind,source=image/packages.toml,target=/run/lumen/packages.toml \
-    PYTHONDONTWRITEBYTECODE=1 python3 /run/lumen/packages.py apply /run/lumen/packages.toml \
-    && rm -rf /run/dnf /var/cache/* /var/lib/dnf /var/log/*
+    before=$(ls -A /run) \
+    && PYTHONDONTWRITEBYTECODE=1 python3 /run/lumen/packages.py apply /run/lumen/packages.toml \
+    && for name in $(ls -A /run); do \
+        if ! printf '%s\n' "$before" | grep -qxF -- "$name"; then \
+            printf 'Removing /run/%s (%s)\n' "$name" "$(rpm --query --file "/run/$name" 2>&1 | paste -sd ' ')"; \
+            rm -rf "/run/${name:?}"; \
+        fi; \
+    done \
+    && rm -rf /var/cache/* /var/lib/dnf /var/log/*
 
 FROM base AS lumen
 
@@ -90,6 +105,19 @@ RUN --mount=type=bind,source=image/overlay,target=/run/lumen/overlay \
     && systemctl preset-all --preset-mode=enable-only \
     && systemctl mask rpm-ostreed-automatic.timer bootc-fetch-apply-updates.timer \
         rpm-ostree-countme.timer
+
+# lumen-video-codecs, in the overlay, fetches RPM Fusion's video drivers on a
+# user's request with the image's copy of image/multilib.py, which knows how
+# to get a build from a Koji (step 1.14c, ADR 0025, decision 4).
+RUN --mount=type=bind,source=image/multilib.py,target=/run/lumen/multilib.py \
+    install -D --mode=0644 /run/lumen/multilib.py /usr/libexec/lumen/multilib.py
+
+# Windows programs and installers open in Bottles, until Lumen's own dialog in
+# Phase 7: Bottles goes first for their types in Plasma's vendor list of
+# default apps, which keeps anything Fedora puts there (image/windows_apps.py,
+# ADR 0024).
+RUN --mount=type=bind,source=image/windows_apps.py,target=/run/lumen/windows_apps.py \
+    PYTHONDONTWRITEBYTECODE=1 python3 /run/lumen/windows_apps.py apply /usr/share/applications/kde-mimeapps.list
 
 # The build version: <Fedora release>.<build date>, with .1, .2 for further
 # builds on the same day (docs/architecture.md, section 9.7). image/build_version.py
@@ -130,6 +158,19 @@ LABEL org.opencontainers.image.title="Lumen OS" \
       org.opencontainers.image.revision="$LUMEN_COMMIT" \
       org.opencontainers.image.source="https://github.com/edmundhills/lumen-os" \
       org.opencontainers.image.url="https://github.com/edmundhills/lumen-os"
+
+# The one-time download number, which every edition inherits. CI fails a build
+# whose update from the newest published build of its edition downloads more
+# than the budget (build-image.yml, DOWNLOAD_BUDGET_MIB), unless this number
+# differs between the two (image/rechunk.py, ADR 0007). A change that
+# knowingly makes users download a lot once, such as a new folder that no
+# package owns, raises it in the same pull request and adds a line here saying
+# why. The update after that one is held to the budget again.
+#   1  Steps 1.13 to 1.14b: overlay folders and a timer's preset link that no
+#      package owns, which change the layer that holds the initramfs; Bottles
+#      in plasma-desktop's kde-mimeapps.list; Firefox and ffmpegthumbs
+#      removed, which moves packages between a few layers. About 365 MiB.
+LABEL org.lumen.one-time-download="1"
 
 # The gaming edition (step 1.10a, docs/decisions/0019-gaming-edition.md): the
 # lumen image plus Steam, Gamescope, MangoHud, GameMode and the controller udev

@@ -43,6 +43,11 @@ HINTS = {
         "usr/lib/sysimage/libdnf5/*",
         "usr/lib/fontconfig/cache/*",
     ],
+    # Lumen's code that the Containerfile installs besides the overlay's files,
+    # such as image/multilib.py for lumen-video-codecs (step 1.14c). It
+    # changes with Lumen, so it goes with the overlay's files rather than into
+    # the shared layer.
+    "lumen-overlay": ["usr/libexec/lumen/*.py"],
 }
 # Every file the overlay adds. No package owns them, and they change whenever
 # Lumen's defaults do.

@@ -3,13 +3,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Unit tests for multilib.py: how it sorts what dnf would install, where it
-# finds a build on Koji, and the checks after installing. dnf and rpm don't run
-# here; install() is tested with them stood in. `just test` runs them in the
-# lint container:
+# finds a build on Koji, how it puts a signed copy back together, and the
+# checks after installing. dnf and Koji don't run here; install() and fetch()
+# are tested with them stood in. Where rpmbuild, rpmsign and gpg are installed,
+# as in the lint container, a real package is built, signed and put back
+# together too. `just test` runs them in the lint container:
 #   python3 -m unittest discover --start-directory image
 
+import os
+import shutil
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import multilib
@@ -73,6 +79,138 @@ class Checks(unittest.TestCase):
             multilib.koji_url("mesa-25.2.5-1.fc44.src.rpm", "31645531", "mesa-dri-drivers", MESA),
             "https://kojipkgs.fedoraproject.org/packages/mesa/25.2.5/1.fc44/data/signed/31645531/i686/"
             "mesa-dri-drivers-25.2.5-1.fc44.i686.rpm")
+
+    def test_kojis_build_and_signature_header(self):
+        """Koji's pathinfo.rpm() and pathinfo.sighdr(), which koji-gc keeps when it prunes the signed copy."""
+        base = "https://kojipkgs.fedoraproject.org/packages/mesa/26.2.5/1.fc45"
+        self.assertEqual(
+            multilib.koji_urls("mesa-26.2.5-1.fc45.src.rpm", "f577861e", "mesa-dri-drivers", "0:26.2.5-1.fc45"),
+            (f"{base}/data/signed/f577861e/i686/mesa-dri-drivers-26.2.5-1.fc45.i686.rpm",
+             f"{base}/i686/mesa-dri-drivers-26.2.5-1.fc45.i686.rpm",
+             f"{base}/data/sigcache/f577861e/i686/mesa-dri-drivers-26.2.5-1.fc45.i686.rpm.sig"))
+
+
+def header(entries, store, fill=b"h"):
+    """An RPM header with ENTRIES index entries and STORE bytes of data, padded to 8 bytes."""
+    data = multilib.HEADER_MAGIC + bytes(4) + entries.to_bytes(4, "big") + store.to_bytes(4, "big")
+    data += fill * (16 * entries + store)
+    return data + bytes((8 - len(data) % 8) % 8)
+
+
+def package(signature, rest=b"main header and payload"):
+    """An RPM file: the lead, a signature header, and the main header with the payload."""
+    return multilib.LEAD_MAGIC + bytes(multilib.LEAD_SIZE - 4) + signature + multilib.HEADER_MAGIC + rest
+
+
+class Splice(unittest.TestCase):
+    """Putting a signed copy back together: the file as built, with the signature header Koji keeps."""
+
+    def test_header_sizes_include_the_padding(self):
+        self.assertEqual(multilib.header_size(header(2, 3), 0), 56)  # 16 + 32 + 3, padded to 56.
+        self.assertEqual(multilib.header_size(header(1, 8), 0), 40)  # Already a multiple of 8.
+
+    def test_the_signature_header_is_replaced_and_the_rest_kept(self):
+        built, signature = package(header(3, 100, b"d")), header(5, 517, b"s")
+        spliced = multilib.splice_signature(built, signature)
+        self.assertEqual(spliced, package(signature))
+        self.assertTrue(spliced.endswith(multilib.HEADER_MAGIC + b"main header and payload"))
+
+    def test_refuses_what_isnt_an_rpm_or_a_header(self):
+        with self.assertRaisesRegex(multilib.MultilibError, "not an RPM package"):
+            multilib.splice_signature(b"<html>Not Found</html>" + bytes(200), header(1, 8))
+        with self.assertRaisesRegex(multilib.MultilibError, "no RPM header"):
+            multilib.splice_signature(package(header(1, 8)), b"<html>Not Found</html>")
+        with self.assertRaisesRegex(multilib.MultilibError, "not the 40 its index says"):
+            multilib.splice_signature(package(header(1, 8)), header(1, 8) + bytes(8))
+        lead = multilib.LEAD_MAGIC + bytes(multilib.LEAD_SIZE - 4)
+        with self.assertRaisesRegex(multilib.MultilibError, "main header isn't where"):
+            multilib.splice_signature(lead + header(1, 8) + b"not a header", header(1, 8))
+        with self.assertRaisesRegex(multilib.MultilibError, "cut short"):
+            multilib.header_size(multilib.HEADER_MAGIC + bytes(6), 0)
+
+
+@unittest.skipUnless(all(shutil.which(tool) for tool in ("rpmbuild", "rpmsign", "rpmkeys", "gpg")),
+                     "needs rpmbuild, rpmsign, rpmkeys and gpg, which the lint container has")
+class RealPackages(unittest.TestCase):
+    """A package built and signed with rpm's own tools, as Fedora's are, then put back together."""
+
+    SPEC = """Name: lumen-test
+Version: {version}
+Release: 1
+Summary: A package for multilib.py's tests
+License: GPL-3.0-or-later
+BuildArch: noarch
+%description
+A package for multilib.py's tests.
+%install
+mkdir -p %{{buildroot}}/usr/share/lumen-test
+echo {version} >%{{buildroot}}/usr/share/lumen-test/version
+%files
+/usr/share/lumen-test/version
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = Path(tempfile.mkdtemp(prefix="lumen-rpm-"))
+        env = dict(os.environ, GNUPGHOME=str(cls.dir / "gnupg"))
+        (cls.dir / "gnupg").mkdir(mode=0o700)
+        quiet = {"check": True, "capture_output": True, "env": env}
+        subprocess.run(["gpg", "--batch", "--passphrase", "", "--quick-gen-key",
+                        "Lumen test key <test@example.invalid>", "rsa2048", "sign", "1d"], **quiet)
+        for version in (1, 2):
+            spec = cls.dir / f"lumen-test-{version}.spec"
+            spec.write_text(cls.SPEC.format(version=version))
+            subprocess.run(["rpmbuild", "-bb", "--define", f"_topdir {cls.dir / 'top'}", str(spec)], **quiet)
+        rpms = cls.dir / "top" / "RPMS" / "noarch"
+        cls.built = (rpms / "lumen-test-1-1.noarch.rpm").read_bytes()
+        cls.other = (rpms / "lumen-test-2-1.noarch.rpm").read_bytes()
+        signed = cls.dir / "signed.rpm"
+        signed.write_bytes(cls.built)
+        subprocess.run(["rpmsign", "--addsign", "--define", "_gpg_name Lumen test key",
+                        "--define", f"_gpg_path {cls.dir / 'gnupg'}", str(signed)], **quiet)
+        cls.signed = signed.read_bytes()
+        key = cls.dir / "key.asc"
+        key.write_bytes(subprocess.run(["gpg", "--armor", "--export", "Lumen test key"], **quiet).stdout)
+        cls.db = cls.dir / "rpmdb"
+        cls.db.mkdir()
+        subprocess.run(["rpmkeys", "--dbpath", str(cls.db), "--import", str(key)], **quiet)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def checksig(self, data, name):
+        path = self.dir / name
+        path.write_bytes(data)
+        return subprocess.run(["rpmkeys", "--dbpath", str(self.db), "--checksig", str(path)],
+                              capture_output=True, text=True).stdout
+
+    def signature_header(self):
+        return self.signed[multilib.LEAD_SIZE:multilib.LEAD_SIZE + multilib.header_size(self.signed, multilib.LEAD_SIZE)]
+
+    def test_signing_changes_only_the_signature_header(self):
+        """What Koji relies on: the main header and payload of the signed copy are the file as built."""
+        def rest(data):
+            return data[multilib.LEAD_SIZE + multilib.header_size(data, multilib.LEAD_SIZE):]
+        self.assertNotEqual(self.signed, self.built)
+        self.assertEqual(rest(self.signed), rest(self.built))
+
+    def test_the_signed_copy_comes_back_byte_for_byte(self):
+        spliced = multilib.splice_signature(self.built, self.signature_header())
+        self.assertEqual(spliced, self.signed)
+        self.assertIn("signatures OK", self.checksig(spliced, "spliced.rpm"))
+
+    def test_another_packages_signature_header_fails_the_check(self):
+        spliced = multilib.splice_signature(self.other, self.signature_header())
+        self.assertNotIn("signatures OK", self.checksig(spliced, "wrong.rpm"))
+        # verify() refuses it, with rpmkeys reading the test's key.
+        real_run = subprocess.run
+
+        def run(cmd, **kwargs):
+            return real_run(cmd[:1] + ["--dbpath", str(self.db)] + cmd[1:], **kwargs)
+        with (self.assertRaisesRegex(multilib.MultilibError, "fails its signature check"),
+              mock.patch.object(multilib.subprocess, "run", side_effect=run)):
+            multilib.verify(str(self.dir / "wrong.rpm"))
 
 
 class Signatures(unittest.TestCase):
@@ -140,6 +278,56 @@ class FetchLike(unittest.TestCase):
         self.assertEqual(curl[-1], "https://kojipkgs.fedoraproject.org/packages/kernel/7.2.13/300.fc45/data/signed/"
                                    "c8ac4916/x86_64/kernel-devel-7.2.13-300.fc45.x86_64.rpm")
         self.assertIn(["rpmkeys", "--checksig", path], calls)
+
+
+class FetchFromKoji(unittest.TestCase):
+    """fetch() when the mirrors have moved on: Koji's signed copy, or the build put back together."""
+
+    def setUp(self):
+        self.dest = tempfile.mkdtemp(prefix="lumen-fetch-")
+        self.addCleanup(shutil.rmtree, self.dest, ignore_errors=True)
+        self.served = {}  # url -> bytes Koji serves
+        self.urls = multilib.koji_urls("mesa-26.2.5-1.fc45.src.rpm", "f577861e", "mesa-dri-drivers",
+                                       "0:26.2.5-1.fc45")
+
+    def run_fetch(self):
+        def run(cmd, **kwargs):
+            if cmd[0] == "dnf":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")  # Not in the mirrors.
+            if cmd[0] == "rpm":
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="mesa-26.2.5-1.fc45.src.rpm\nRSA/SHA256, Mon, Key ID 7a8b9c0df577861e\n", stderr="")
+            if cmd[0] == "curl":
+                url, path = cmd[-1], cmd[cmd.index("--output") + 1]
+                if url not in self.served:
+                    return subprocess.CompletedProcess(cmd, 22, stdout="", stderr="404")
+                Path(path).write_bytes(self.served[url])
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            raise AssertionError(cmd)
+        with mock.patch.object(multilib.subprocess, "run", side_effect=run):
+            return multilib.fetch("mesa-dri-drivers", "0:26.2.5-1.fc45", self.dest)
+
+    def test_the_signed_copy_when_koji_still_has_it(self):
+        self.served[self.urls[0]] = b"signed"
+        path = self.run_fetch()
+        self.assertEqual(Path(path).read_bytes(), b"signed")
+        self.assertEqual(os.listdir(self.dest), ["mesa-dri-drivers-26.2.5-1.fc45.i686.rpm"])
+
+    def test_the_build_and_its_signature_header_when_the_copy_is_pruned(self):
+        signature = header(7, 300, b"s")
+        self.served[self.urls[1]] = package(header(2, 40, b"d"))
+        self.served[self.urls[2]] = signature
+        path = self.run_fetch()
+        self.assertEqual(Path(path).read_bytes(), package(signature))
+        self.assertEqual(os.listdir(self.dest), ["mesa-dri-drivers-26.2.5-1.fc45.i686.rpm"])  # No parts left.
+
+    def test_says_where_it_looked_when_koji_has_neither(self):
+        self.served[self.urls[1]] = package(header(2, 40))
+        with self.assertRaises(multilib.MultilibError) as caught:
+            self.run_fetch()
+        for url in self.urls:
+            self.assertIn(url, str(caught.exception))
+        self.assertEqual(os.listdir(self.dest), [])
 
 
 class Install(unittest.TestCase):

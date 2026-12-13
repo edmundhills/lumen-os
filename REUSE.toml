@@ -36,6 +36,14 @@ path = "image/gaming/RPM-GPG-KEY-rpmfusion-nonfree-fedora-2020"
 SPDX-FileCopyrightText = "RPM Fusion"
 SPDX-License-Identifier = "BSD-1-Clause"
 
+# RPM Fusion's free signing key, copied unchanged from its release package
+# (github.com/rpmfusion/rpmfusion-free-release), with which lumen-video-codecs
+# checks RPM Fusion's video drivers (step 1.14c, ADR 0025).
+[[annotations]]
+path = "image/overlay/usr/share/pki/lumen/RPM-GPG-KEY-rpmfusion-free-fedora-2020"
+SPDX-FileCopyrightText = "RPM Fusion"
+SPDX-License-Identifier = "BSD-1-Clause"
+
 [[annotations]]
 path = "image/gaming/keys.sha256"
 SPDX-FileCopyrightText = "2026 Lumen OS contributors"

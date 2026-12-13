@@ -5,9 +5,9 @@
 # Build one edition of image/Containerfile, the way `just build-image` does in
 # WSL, re-chunk it into the layers users download, make its SBOM and the qcow2
 # the boot test starts, and, when asked, push it to ghcr.io and sign it.
-# image.yml calls this once per edition for every push and pull request, on a
-# runner each (ADR 0023); only its jobs for main ask for the push.
-# docs/architecture.md, sections 9.5 and 9.8.
+# image.yml calls this once per edition for branches and pull requests, and
+# publish.yml for main, on a runner each (ADR 0023); only publish.yml asks for
+# the push. docs/architecture.md, sections 9.5 and 9.8.
 #
 # The editions and their images (docs/architecture.md, section 9.5):
 #   lumen          ghcr.io/<owner>/lumen                the lumen stage
@@ -21,7 +21,8 @@
 # build of the edition on ghcr.io, so an update downloads only the layers whose
 # packages changed. Each run says how much that is, and fails when a build on
 # the same base image as the newest one would make users download more than
-# DOWNLOAD_BUDGET_MIB (risk 14 in docs/risks.md).
+# DOWNLOAD_BUDGET_MIB (risk 14 in docs/risks.md), unless the change declares
+# itself a one-time download in image/Containerfile.
 #
 # Signing (ADR 0008): the sign job signs the pushed digest with cosign and
 # attaches the SBOM to it as a signed attestation. Its key is a secret of the
@@ -59,8 +60,8 @@ on:
         description: The private key's password.
         required: false
 
-# No permissions here: the jobs get exactly those their caller in image.yml
-# grants, and only the caller for main can write packages.
+# No permissions here: the jobs get exactly those their caller grants, and only
+# the caller for main, publish.yml, can write packages.
 
 # Naming the shell makes GitHub run each step with `bash -eo pipefail`. Its
 # default, `bash -e`, ignores a failure on the left of a pipe, so a check
@@ -87,15 +88,14 @@ jobs:
       # The most an update between two builds on the same base may download.
       # A rebuild of an unchanged commit downloads 41 MiB: the rpm database
       # and the rest of what every build writes afresh, and the ostree commit
-      # (ADR 0007). A change that needs more raises this in the same pull
-      # request and says why.
+      # (ADR 0007). A change that needs more on every build raises this in
+      # the same pull request and says why. A change that needs more once,
+      # such as a new folder no package owns, raises the image's one-time
+      # download number instead (the label org.lumen.one-time-download in
+      # image/Containerfile): the update from a build with another number
+      # isn't held to the budget, whichever edition it is and wherever dev
+      # has moved in the meantime (image/rechunk.py).
       DOWNLOAD_BUDGET_MIB: 100
-      # An earlier build, by digest, that an update isn't held to the budget
-      # from, for a change that alters many files once. It stops applying as
-      # soon as dev moves on. Now lumen's dev 44.20261030.3: Lumen's tuned
-      # profiles add folders no package owns, which change the shared layer
-      # once (ADR 0007 and 0013, Follow-up).
-      DOWNLOAD_BUDGET_EXEMPT: "sha256:aae3c743479712804d1233fb7a43b7285385b5f0545c64aee056c9c59ab572d7"
       # osbuild's image-builder, which bootc-image-builder became, makes the
       # qcow2 (ADR 0011): the container of its release 88.0.0, by digest.
       IMAGE_BUILDER: >-
@@ -283,6 +283,40 @@ jobs:
               --query --all --queryformat '%{ARCH}\n' | grep -cx i686 || true)"
           } >>"$GITHUB_STEP_SUMMARY"
 
+      # lumen-video-codecs fetches RPM Fusion's video drivers at exactly the
+      # image's Mesa, on a user's request (step 1.14c-1, ADR 0025, decision 4):
+      # run it in the image just built, with the runner's network, which the
+      # build's own checks don't have. The gaming edition has 32-bit Mesa too.
+      # It fails on a wrong signature, files outside the driver folders, or
+      # another Mesa's libgallium. When RPM Fusion has no build of the image's
+      # Mesa yet (exit status 3), it says so and goes on. Builds of main
+      # publish whatever this step says: the drivers are an opt-in, and
+      # RPM Fusion being down mustn't hold the image back.
+      - name: Fetch RPM Fusion's video drivers
+        if: inputs.edition == 'lumen' || inputs.edition == 'gaming'
+        continue-on-error: ${{ inputs.publish }}
+        run: |
+          out=$RUNNER_TEMP/video-codecs log=$RUNNER_TEMP/video-codecs.log status=0
+          sudo podman run --rm --pull=never --volume "$RUNNER_TEMP:/out" \
+            --entrypoint /usr/libexec/lumen-video-codecs "$LOCAL_IMAGE" fetch /out/video-codecs \
+            2>&1 | tee "$log" || status=$?
+          {
+            printf "### RPM Fusion's video drivers for %s\n\n" "$IMAGE"
+            printf '```text\n'
+            cat "$log"
+            if [[ -d $out ]]; then
+              cat "$out/lumen-video-codecs.json"
+              (cd "$out" && find . -type f | sort)
+            fi
+            printf '```\n'
+          } >>"$GITHUB_STEP_SUMMARY"
+          sudo rm -rf "$out"
+          if ((status == 3)); then
+            printf "::warning::RPM Fusion has no build of its video drivers for this image's Mesa yet.\n"
+          elif ((status != 0)); then
+            exit "$status"
+          fi
+
       # Read the newest build of the edition on ghcr.io, as users would,
       # without logging in. Re-chunking keeps its layer plan once it is
       # re-chunked itself, and the next step measures the update from it.
@@ -294,6 +328,14 @@ jobs:
         run: |
           dir=$RUNNER_TEMP/previous log=$RUNNER_TEMP/previous.log
           mkdir -p "$dir"
+          # Builds of main listed the edition's tags with the login above. An
+          # edition with no dev yet has nothing to read: before its first
+          # push, ghcr.io refuses an anonymous reader with 403, as it does for
+          # a private package, rather than say the name is unknown.
+          if [[ $PUBLISH == true ]] && ! grep -qF '"dev"' "$RUNNER_TEMP/tags-$IMAGE.json"; then
+            printf '%s:dev does not exist yet.\n' "$REGISTRY_IMAGE"
+            exit 0
+          fi
           if ! digest=$(skopeo inspect --no-creds --format '{{.Digest}}' "docker://$REGISTRY_IMAGE:dev" 2>"$log"); then
             if grep -qiE 'manifest unknown|name unknown|not known to registry' "$log"; then
               printf '%s:dev does not exist yet.\n' "$REGISTRY_IMAGE"
@@ -330,7 +372,8 @@ jobs:
           df -h /
 
       # What an update from the newest build on ghcr.io to this one downloads.
-      # Over the budget, the build fails, unless the base image changed.
+      # Over the budget, the build fails, unless the base image changed or
+      # the build declares a one-time download.
       - name: Measure the download
         run: |
           dir=$RUNNER_TEMP/previous new=$RUNNER_TEMP/new
@@ -340,15 +383,7 @@ jobs:
           sudo skopeo inspect --raw "oci:$RUNNER_TEMP/rechunked:latest" >"$new/manifest.json"
           # shellcheck disable=SC2024
           sudo skopeo inspect --config "oci:$RUNNER_TEMP/rechunked:latest" >"$new/config.json"
-          budget=$DOWNLOAD_BUDGET_MIB previous=
-          # The previous manifest's bytes give its digest.
-          [[ ! -f $dir/manifest.json ]] || previous=sha256:$(sha256sum <"$dir/manifest.json" | cut -d' ' -f1)
-          if [[ -n $DOWNLOAD_BUDGET_EXEMPT && $previous == "$DOWNLOAD_BUDGET_EXEMPT" ]]; then
-            printf 'The update from %s is not held to the budget (DOWNLOAD_BUDGET_EXEMPT).\n\n' \
-              "$DOWNLOAD_BUDGET_EXEMPT" | tee -a "$GITHUB_STEP_SUMMARY"
-            budget=1000000
-          fi
-          args=("$budget" "$new/manifest.json" "$new/config.json")
+          args=("$DOWNLOAD_BUDGET_MIB" "$new/manifest.json" "$new/config.json")
           [[ ! -f $dir/manifest.json ]] || args+=("$dir/manifest.json" "$dir/config.json")
           python3 image/rechunk.py download "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -530,7 +565,7 @@ jobs:
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
         run: |
           if [[ -z $COSIGN_PRIVATE_KEY ]]; then
-            printf '::error::%s %s\n' "The image-signing environment has no COSIGN_PRIVATE_KEY secret, or image.yml" \
+            printf '::error::%s %s\n' "The image-signing environment has no COSIGN_PRIVATE_KEY secret, or publish.yml" \
               "doesn't pass it. docs/decisions/0008-image-signing.md says how the key is made and stored."
             exit 1
           fi

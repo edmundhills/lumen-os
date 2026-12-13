@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: 2026 Lumen OS contributors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The koji workflow: Fedora's Koji still serves what the gaming editions' build
+# falls back to when the mirrors have moved past the pinned base, including a
+# build whose signed copy Koji has pruned (image/multilib.py, ADR 0019,
+# Follow-up; tests/koji/check-koji.py). It runs when that code changes, every
+# week, because Koji's clean-up rules are Fedora's to change, and by hand.
+
+name: koji
+
+on:
+  push:
+    paths:
+      - image/multilib.py
+      - tests/koji/**
+      - .github/workflows/koji.yml
+  pull_request:
+    paths:
+      - image/multilib.py
+      - tests/koji/**
+      - .github/workflows/koji.yml
+  schedule:
+    - cron: "23 6 * * 3"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# `bash -eo pipefail` for every step (build-image.yml).
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  koji:
+    name: Fetch builds from Fedora's Koji, signed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The lint container's Fedora, from its pin, which has rpm, curl and
+      # Fedora's keys for the releases around it, with Python added.
+      - name: Fetch and check
+        run: |
+          fedora=$(sed -n 's/^FROM //p' tests/lint/Containerfile)
+          podman run --rm --volume "$PWD:/src:ro" --workdir /src "$fedora" bash -c '
+            dnf install --assumeyes --quiet --setopt=install_weak_deps=False python3 >/dev/null &&
+              python3 tests/koji/check-koji.py /etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-45-primary'
