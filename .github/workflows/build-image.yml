@@ -363,17 +363,36 @@ jobs:
       # image/rechunk.sh re-chunks the image with rpm-ostree, from the image
       # itself, into an OCI layout, then checks it: the same labels and
       # settings, image/check-image.sh and bootc container lint.
+      #
+      # The gaming editions are re-chunked without the previous build's layer
+      # plan. Their 32-bit packages share names with their 64-bit twins, and
+      # the ostree-ext that rpm-ostree 2026.3 carries maps a name in a prior
+      # plan to only one of them, then aborts on the objects it left out
+      # (bootc issue 1885, "assertion `left == right` failed" in chunking.rs;
+      # image run 49158316963). ostree-ext fixed it on 2026-10-23 (bootc
+      # v1.17.2). Remove this when the base's rpm-ostree has the fix: the
+      # weekly bump's pull request names the new rpm-ostree (ADR 0007,
+      # Follow-up).
       - name: Re-chunk
+        env:
+          FRESH_PLAN: ${{ contains(inputs.edition, 'gaming') }}
         run: |
           plan=$RUNNER_TEMP/previous/plan previous=()
           [[ ! -f $plan ]] || previous=("$(<"$plan")")
+          if [[ $FRESH_PLAN == true && ${#previous[@]} -gt 0 ]]; then
+            printf '%s %s: %s\n' 'Not keeping the layer plan of' "${previous[0]}" \
+              'rpm-ostree 2026.3 aborts on 32-bit packages in a prior plan (bootc issue 1885).'
+            previous=()
+          fi
           sudo image/rechunk.sh "$LOCAL_IMAGE" "$RUNNER_TEMP/rechunked" "${previous[@]}"
           sudo du -sh "$RUNNER_TEMP/rechunked"
           df -h /
 
       # What an update from the newest build on ghcr.io to this one downloads.
       # Over the budget, the build fails, unless the base image changed or
-      # the build declares a one-time download.
+      # the build declares a one-time download. The gaming editions, which
+      # are re-chunked afresh until rpm-ostree is fixed (above), are measured
+      # and reported but not held to it.
       - name: Measure the download
         run: |
           dir=$RUNNER_TEMP/previous new=$RUNNER_TEMP/new
@@ -383,7 +402,13 @@ jobs:
           sudo skopeo inspect --raw "oci:$RUNNER_TEMP/rechunked:latest" >"$new/manifest.json"
           # shellcheck disable=SC2024
           sudo skopeo inspect --config "oci:$RUNNER_TEMP/rechunked:latest" >"$new/config.json"
-          args=("$DOWNLOAD_BUDGET_MIB" "$new/manifest.json" "$new/config.json")
+          budget=$DOWNLOAD_BUDGET_MIB
+          if [[ $EDITION == *gaming* ]]; then
+            printf '%s %s\n\n' "This edition is re-chunked without the previous build's plan (bootc issue 1885)," \
+              "so its update isn't held to the budget." | tee -a "$GITHUB_STEP_SUMMARY"
+            budget=1000000
+          fi
+          args=("$budget" "$new/manifest.json" "$new/config.json")
           [[ ! -f $dir/manifest.json ]] || args+=("$dir/manifest.json" "$dir/config.json")
           python3 image/rechunk.py download "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
 
