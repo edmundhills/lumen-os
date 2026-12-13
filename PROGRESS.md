@@ -24,27 +24,21 @@ Claude reads CLAUDE.md automatically, does that step (plus any ➕ steps right a
 
 ## Current step
 
-**1.14c**: Steam's hardware encoding on AMD, as an opt-in download on each machine ([ADR 0025](docs/decisions/0025-codecs.md), decision 4; notes below). Then 1.15.
+**1.14c-1**, waiting for its CI run, then **1.14c-2**. Step 1.14c turned out to be three steps (notes below, "1.14c"). 1.14c-1's code is pushed: `lumen-video-codecs fetch` downloads RPM Fusion's video drivers at the image's Mesa and checks them. **First, at the next session:** read image run 49125439431 (for `4bbdb1f`; the history's "1.14c-1" entry says what to look for). If it is green, push the one commit held back for it ("fix(ci): install Python in the koji workflow's Fedora container", the commit after the one that wrote this, which a push would have started a second image run for), read the koji workflow's run, record both in the history and ADR 0019 and 0025, and tick 1.14c-1. If anything failed, fix that first.
 
-Where things stand (2026-11-11):
+Where things stand (2026-12-13):
 
-- **`main`** is at the base bump to Kinoite 45.20261102.0 (pull request #4). Its last run published and signed `lumen` (`dev` is `45.20261108`) and stopped `lumen-gaming` at its first publish, which a fix waiting on the branch repairs.
-- **The branch `ccr-d3f590a0-rbcjnh`** holds everything that isn't on `main` yet: the `lumen-gaming` publish fix and steps 1.13 to 1.14b (the branch `claude/progress-next-step-cvyy8f`, which it contains, green in image run 42640758130), and the review of 2026-11-11.
-- **The review of 2026-11-11** (the owner asked for a look at the work so far and at the plan; [history](docs/history/phase-1.md) has the detail under "Review, 2026-11-11"):
-  - The first-boot apps, the browser among them, now install as soon as the PC is online. Before, a PC that was offline two minutes after starting got them only after a restart.
-  - A change that is large to download once now says so in the image (`org.lumen.one-time-download` in `image/Containerfile`), in place of a digest in the workflow that went stale whenever `main` published.
-  - Pushes that change only documents no longer start the two-hour image build on branches, or cancel the one before them; `main` builds from its own workflow, `publish`, on every merge as before.
-  - This file was 147 KB; the finished steps' records moved to `docs/history/`.
-  - The plan builds its tests and its translation tooling before what they check: three new steps (3.2a, 4.1a, 4.1b), and 2.13 now builds the harness they share. "Changes to the plan" below says why.
-  - CI on the branch, for `9704cf7`: lint (run 43106109083) and the thumbnails test (43106109126) are green. Image run 43106109097, the first to build the label and the changed units into real images, was still building when this was written: **look at it first**, record its result here and in the history, and fix what it found before 1.14c.
+- **Nothing moved for a month.** `main` is still at the base bump of 2026-11-08 (`dev` is `45.20261108`, `lumen` only), and the branch `ccr-d3f590a0-rbcjnh` holds everything since: the `lumen-gaming` publish fix, steps 1.13 to 1.14b, the review of 2026-11-11, and this session's work.
+- **The review's image run** (43106109097, for `9704cf7`) built and booted `lumen` (12 of 12) and `lumen-nvidia` (14 of 14), with the one-time download label and the first-boot apps' retry working as meant. Both gaming editions stopped in the 32-bit step: Koji had pruned the signed copy of the image's 32-bit Mesa. Fixed (`101e3c8`): the signed copy is rebuilt from the file as built and the signature header Koji keeps (ADR 0019, Follow-up).
+- **The pin had gone stale.** The next run (49124151465, on the base of 2026-11-02) failed in every edition: Lumen's packages pulled in 125 newer Fedora packages, KWin and Plasma 6.8.4 among them, and the new Plasma Login Manager left `/run/plasmalogin`, which bootc's lint refuses, as at step 1.10a. The branch now carries pull request #7's bump to Kinoite 45.20261207.0 (KWin and Plasma 6.8.4), so merging the branch merges #7 too.
 
 ## Waiting for the owner
 
 In order. The first two publish what is already built; the rest block later steps.
 
-1. **Merge the branch `ccr-d3f590a0-rbcjnh` into `main`** (through a pull request if you like). The first build of `main` afterwards publishes `lumen-gaming` for the first time, and `lumen` with a one-time download of about 365 MiB, which the image declares, so nothing needs editing first. It is also the first run of the new `publish` workflow: if any of its jobs fails, say so at the start of the next session.
+1. **Merge the branch `ccr-d3f590a0-rbcjnh` into `main`** once its image run is green (through a pull request if you like). It carries pull request #7's base bump, which GitHub then shows as merged too. The first build of `main` afterwards publishes `lumen-gaming` for the first time, and `lumen` on the new base, which isn't held to the download budget. It is also the first run of the `publish` workflow: if any of its jobs fails, say so at the start of the next session.
 2. **Then check that the `lumen-gaming` package on ghcr.io is public**, as `lumen`'s was from its first push; if not, make it public in the package's settings.
-3. **Pull request #7**, the weekly base bump (Kinoite 45.20261109.0): press "Approve workflows to run", and merge it once its checks are green. Before or after the branch, either order works. The base workflow refreshes it every Monday until it is merged.
+3. **Merge each Monday's base bump within the week**, or decide that they may land by themselves (below). A pin more than a couple of weeks old breaks the build in two ways this month showed: Fedora's newer packages drag the desktop forward, and Koji's signed copies of the old builds disappear. Each bump pull request needs "Approve workflows to run" first: GitHub held the checks of #1, #4 and #7 alike.
 4. **1.11a 👤, Lumen's kernel module signing key** ([ADR 0021](docs/decisions/0021-module-signing-key.md), "How the key is made and kept"). Until it exists, the NVIDIA editions are built and tested but not published (steps 1.11c and 1.12c-2).
 5. **Decide how commits get their sign-off.** CONTRIBUTING.md asks for a `Signed-off-by:` line on every commit; Claude never adds one, and pull requests #2, #3, #5 and #6 were merged without. Either sign off before merging (`git rebase --exec 'git commit --amend --no-edit --reset-author --signoff' main`), or say that the rule should change.
 
@@ -54,6 +48,7 @@ Your call, blocking nothing:
 - The spec's "only accepts our signed images" is read as "Lumen's images only with Lumen's signature"; read for every image it would break Toolbx and distrobox (ADR 0008). Say if the spec should spell that out.
 - CONTRIBUTING.md says the base workflow's own commits carry no sign-off, the DCO rule's one exception besides AI assistants. Confirm or change it.
 - A merge to `main` that changes only documents still builds and publishes all four editions, because the spec's release train says every merge to `main` builds `dev`. Say if `main` should skip those too, as branches now do.
+- Whether a base bump that passes every check may reach `main` without you: the base workflow could merge its own pull request once the checks are green. You would then review bumps after the fact, in `main`'s history, rather than before. Until you say so, bumps wait for you (item 3).
 
 ## Facts every session needs
 
@@ -68,6 +63,7 @@ Your call, blocking nothing:
   - The runners' Podman is Ubuntu's 4.9.3; WSL's is 5.8.9. When CI and WSL disagree, suspect that first. The runners have KVM.
   - If a sign job sits at "Starting job" for hours, cancel the run, then "Re-run failed jobs".
   - A run's summary page holds 1 MB at most, and GitHub deletes runs after 90 days; the tags on ghcr.io keep the digests.
+- **A stale pin breaks the build.** The base stage installs Lumen's packages from Fedora's current mirrors, so the further the pinned Kinoite falls behind, the more Fedora packages that install upgrades with them (125 on a six-week-old pin, KWin among them), and the gaming editions' 32-bit packages must come from Koji. When a build fails in ways that look unrelated to the change, compare the `# Pinned:` date with today first; the fix is the newest base, from the open bump pull request.
 - **Image build rules**, each learned from a failed build:
   - A stage that runs dnf deletes `/run/dnf`, `/var/cache/*`, `/var/lib/dnf` and `/var/log/*` afterwards, and whatever its packages' scripts left in `/run`.
   - Build steps run Python with `PYTHONDONTWRITEBYTECODE=1`.
@@ -82,7 +78,10 @@ Your call, blocking nothing:
 Found while doing earlier steps. Read the lines for your step; the history and the ADRs have the detail.
 
 - **1.11a, 1.11c, 1.12c-2** (the module signing key): [ADR 0021](docs/decisions/0021-module-signing-key.md). Until the key exists, builds sign NVIDIA's modules with a throwaway key, and `publish.yml` sets `publish: false` for the two NVIDIA editions.
-- **1.14c**: ADR 0025, decision 4, has the design: RPM Fusion's `mesa-va-drivers-freeworld` at the image's exact Mesa version, kept in `/var/lib/lumen/codecs`, checked with RPM Fusion's key, VA-API pointed at it, and a service at each start that turns it off while the image's Mesa differs. RPM Fusion's Mesa can run ahead of the image's (26.2.6 against 26.2.5 on 2026-11-08), so the command must say plainly when there is no matching build yet.
+- **1.14c** (ADR 0025, decision 4, and its Follow-up of 2026-12-13):
+  - RPM Fusion's mirrors keep only their newest Mesa, and an installed Lumen, above all on beta and stable, is often a release behind. So `lumen-video-codecs` looks the build up on RPM Fusion's Koji (`koji.rpmfusion.org/kojifiles/packages/mesa-freeworld/<version>/`), downloads it from RPM Fusion's server when it still has it and from the Koji otherwise, and checks it against RPM Fusion's free key in an rpm database of its own. Whether RPM Fusion's Koji lays out signed copies and signature headers as Fedora's does is first seen in CI.
+  - **1.14c-2**, turning them on: the package's own layout decides the details, so read the file list on image run 49125439431's summary page first. Its libgallium replaces the image's for every program through `ld.so.conf.d` (RPM Fusion's way), so the check at each start must turn the drivers off before the login screen whenever the image's Mesa moved. Choose between a bind mount onto an empty `/usr/lib64/dri-freeworld` (and `/usr/lib/dri-freeworld` on the gaming editions) that the image ships, and a systemd-sysext extension in `/var/lib/extensions`; either way no `LIBVA_DRIVERS_PATH`, which would follow programs into Flatpak sandboxes and break their own drivers. Check in Fedora's `libva` build that it looks in `dri-freeworld` first. The files under `/var` need SELinux labels a confined program may map, `lib_t`. Add `on`, `off` and `status` that says whether they are on, a service at each start, and a timer that fetches a matching build once online for a user who opted in; the boot test checks the service with nothing downloaded and with a stand-in of another Mesa version.
+  - **1.14c-3** 👤 at 1.17: on a PC with AMD graphics, turn them on, then check Steam's Remote Play or game recording encodes in hardware (`vainfo` lists H.264 and HEVC encoding), that the desktop still starts after an update that moves Mesa, and that Firefox's hardware decoding still works.
 - **1.17** (acceptance) must also show what CI can't:
   - the first-boot apps downloading once the PC is online, and an `.exe` opening in Bottles;
   - the interim top bar, which nobody has seen yet;
@@ -178,7 +177,10 @@ Found while doing earlier steps. Read the lines for your step; the history and t
 - [ ] **1.14** 👤 Codecs and hardware video decoding: Claude writes the options and their legal trade-offs as an ADR; you choose; Claude ships the choice.
   - [x] **1.14a** The owner's choice (ADR 0025, option A): Fedora's codecs in the image; Flathub's Firefox and KDE's Haruna in the preinstall list; Kinoite's Firefox RPM removed, with nothing left naming it.
   - [x] **1.14b** H.264 and HEVC video thumbnails from Flathub's codecs: `ffmpegthumbs` removed; Lumen's `.thumbnailer` runs the newest freedesktop runtime's `ffmpeg` in `flatpak run --sandbox` with only the file readable; the runtime preinstalled; a CI test with H.264 and HEVC clips.
-  - [ ] **1.14c** Steam's hardware encoding on AMD, opt-in on each machine: a command that downloads RPM Fusion's `mesa-va-drivers-freeworld` at the image's exact Mesa version into `/var/lib/lumen/codecs`, checked with RPM Fusion's key, and points VA-API at it; a service at each start that turns it off while the image's Mesa differs.
+  - [ ] **1.14c** Steam's hardware encoding on AMD, opt-in on each machine (ADR 0025, decision 4). Split on 2026-12-13:
+    - [ ] **1.14c-1** `lumen-video-codecs fetch DIR`: RPM Fusion's `mesa-va-drivers-freeworld` at exactly the image's Mesa version, from RPM Fusion's server or its Koji, checked with RPM Fusion's key alone, its files limited to the driver folders, unpacked. CI runs it in the `lumen` and `gaming` images.
+    - [ ] **1.14c-2** Turning them on and off: `on`, `off`, `status`; the drivers in `/var/lib/lumen/codecs` reach libva and the dynamic linker without `LIBVA_DRIVERS_PATH`; a service at each start, before the login screen, turns them off while the image's Mesa differs; a timer fetches a matching build for a user who opted in. Boot test.
+    - [ ] **1.14c-3** 👤 On AMD hardware, at the Phase 1 acceptance (1.17): Steam encodes in hardware, and updates that move Mesa keep the desktop working.
 - [ ] **1.15** Compatibility database v0 in `compat/`: JSON schema, validation test, first 20 entries, ODbL licence file.
 - [ ] **1.16** ⚠️ Nightly CI compatibility job: install and launch freely downloadable Windows apps under the image's Wine, screenshot the window, update each entry's "last tested".
 - [ ] **1.17** 👤 Phase 1 acceptance: install the ISO in a VM (VirtualBox 7 has a virtual TPM and Secure Boot) with encryption; `bootc status`, `bootc upgrade`, `bootc rollback`; double-clicking an `.exe` opens Bottles; the compatibility job is green. Claude writes the checklist, which also covers what CI can't see ("Notes for steps still to come"); you run it.
