@@ -239,18 +239,19 @@ def fetch(name, evr, dest, arch="i686", twin=None):
 def from_koji(urls, path, spec):
     """Download a build from Koji to PATH: its signed copy, or the file as built joined with its signature header.
 
-    URLS is koji_urls()'s answer. Returns False if Koji has neither. Nothing
-    is checked here: verify() checks the signature after.
+    URLS is koji_urls()'s answer. Returns the URL it came from, the signed
+    copy's or the build's, or None if Koji has neither. Nothing is checked
+    here: verify() checks the signature after.
     """
     signed, built, sighdr = urls
     if download(signed, path):
-        return True
+        return signed
     print(f"Koji has no signed copy of {spec} any more; joining the build {built} "
           f"with its signature header {sighdr}", flush=True)
     parts = path + ".built", path + ".sig"
     try:
         if not (download(built, parts[0]) and download(sighdr, parts[1])):
-            return False
+            return None
         with open(parts[0], "rb") as f, open(parts[1], "rb") as g:
             data = splice_signature(f.read(), g.read())
     finally:
@@ -259,7 +260,7 @@ def from_koji(urls, path, spec):
                 os.remove(part)
     with open(path, "wb") as f:
         f.write(data)
-    return True
+    return built
 
 
 def import_keys():

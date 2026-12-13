@@ -178,22 +178,28 @@ echo /usr/lib64/dri-freeworld >%{{buildroot}}/etc/ld.so.conf.d/mesa-freeworld-x8
         cls.key = cls.dir / "key.asc"
         cls.key.write_bytes(subprocess.run(["gpg", "--armor", "--export", "RPM Fusion stand-in"], **cls.quiet).stdout)
         cls.good = cls.build("good", "libgallium-26.2.5.so")
+        cls.unsigned = cls.build("good", "libgallium-26.2.5.so", signer=None, copy="unsigned")
         cls.evil = cls.build("evil", "libgallium-26.2.5.so", extra="/usr/bin/vainfo")
         cls.stale = cls.build("stale", "libgallium-26.2.4.so")
         cls.stranger = cls.build("stranger", "libgallium-26.2.5.so", signer="Someone else")
 
     @classmethod
-    def build(cls, name, gallium, extra=None, signer="RPM Fusion stand-in"):
+    def build(cls, name, gallium, extra=None, signer="RPM Fusion stand-in", copy=None):
+        """Build NAME's package once, and return a copy of it signed by SIGNER (or unsigned, with COPY named)."""
         spec = cls.dir / f"{name}.spec"
         spec.write_text(cls.SPEC.format(
             gallium=gallium, extra_dir=f"%{{buildroot}}{os.path.dirname(extra)}" if extra else "",
             extra_file=f"echo x >%{{buildroot}}{extra}" if extra else "", extra_list=extra or ""))
         top = cls.dir / f"top-{name}"
-        subprocess.run(["rpmbuild", "-bb", "--target", "x86_64", "--define", f"_topdir {top}", str(spec)],
-                       **cls.quiet)
-        path = next((top / "RPMS").glob("*/*.rpm"))
-        subprocess.run(["rpmsign", "--addsign", "--define", f"_gpg_name {signer}",
-                        "--define", f"_gpg_path {cls.gnupg}", str(path)], **cls.quiet)
+        if not top.exists():
+            subprocess.run(["rpmbuild", "-bb", "--target", "x86_64", "--define", f"_topdir {top}", str(spec)],
+                           **cls.quiet)
+        built = next((top / "RPMS").glob("*/*.rpm"))
+        path = cls.dir / f"{name}-{copy or signer.replace(' ', '-')}.rpm"
+        shutil.copyfile(built, path)
+        if signer:
+            subprocess.run(["rpmsign", "--addsign", "--define", f"_gpg_name {signer}",
+                            "--define", f"_gpg_path {cls.gnupg}", str(path)], **cls.quiet)
         return path
 
     @classmethod
@@ -209,7 +215,9 @@ echo /usr/lib64/dri-freeworld >%{{buildroot}}/etc/ld.so.conf.d/mesa-freeworld-x8
             if url not in served:
                 return False
             source = served[url]
-            Path(path).write_bytes(source.encode() if isinstance(source, str) else source.read_bytes())
+            if isinstance(source, Path):
+                source = source.read_bytes()
+            Path(path).write_bytes(source.encode() if isinstance(source, str) else source)
             return True
         dest = self.dir / f"out-{len(os.listdir(self.dir))}"
         with (mock.patch.object(codecs, "image_mesa", return_value=(self.VERSION, "1.fc45", ["x86_64"])),
@@ -250,7 +258,7 @@ echo /usr/lib64/dri-freeworld >%{{buildroot}}/etc/ld.so.conf.d/mesa-freeworld-x8
         with self.assertRaisesRegex(codecs.Error, "isn't signed with RPM Fusion's key"):
             self.fetch({**self.listing(), server[0]: self.stranger})
         with self.assertRaisesRegex(codecs.Error, "isn't signed with RPM Fusion's key"):
-            self.fetch({**self.listing(), server[0]: self.dir / "top-good/RPMS/x86_64/../../../good.spec"})
+            self.fetch({**self.listing(), server[0]: self.unsigned})
 
     def test_files_outside_the_driver_folders_stop_it(self):
         server, _koji = self.urls()
@@ -265,8 +273,22 @@ echo /usr/lib64/dri-freeworld >%{{buildroot}}/etc/ld.so.conf.d/mesa-freeworld-x8
     def test_no_build_for_this_fedora_yet(self):
         with self.assertRaisesRegex(codecs.NotYet, "no build of its video drivers for Mesa 26.2.5 on Fedora 45"):
             self.fetch({f"{codecs.KOJI}/mesa-freeworld/26.2.5/": LISTING.replace(".fc45", ".fc44")})
+        # No folder for this Mesa version, but the package's folder is there.
         with self.assertRaises(codecs.NotYet):
+            self.fetch({f"{codecs.KOJI}/mesa-freeworld/": "<html></html>"})
+
+    def test_a_koji_it_cant_read_isnt_taken_for_no_build(self):
+        with self.assertRaisesRegex(codecs.Error, "Koji can't be read"):
             self.fetch({})
+
+    def test_the_build_joined_with_its_signature_header_when_koji_pruned_the_copy(self):
+        _server, koji = self.urls()
+        signed = self.good.read_bytes()
+        size = multilib.header_size(signed, multilib.LEAD_SIZE)
+        dest, record, _asked = self.fetch({
+            **self.listing(), koji[1]: self.unsigned, koji[2]: signed[multilib.LEAD_SIZE:multilib.LEAD_SIZE + size]})
+        self.assertEqual(record["packages"], {"x86_64": koji[1]})
+        self.assertTrue((dest / "usr/lib64/dri-freeworld/radeonsi_drv_video.so").is_file())
 
     def test_a_build_neither_source_has(self):
         with self.assertRaisesRegex(codecs.Error, "neither its server nor its Koji"):

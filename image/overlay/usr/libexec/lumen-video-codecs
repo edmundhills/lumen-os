@@ -139,9 +139,12 @@ def unpack(path, dest):
     archive = path + ".tar"
     with open(path, "rb") as src, open(archive, "wb") as out:
         subprocess.run(["rpm2archive", "--nocompression", "-"], stdin=src, stdout=out, check=True)
-    with tarfile.open(archive) as tar:
-        members = [m for m in tar.getmembers() if not m.name.lstrip("./").startswith("usr/lib/.build-id")]
-        tar.extractall(dest, members=members, filter="data")
+    try:
+        with tarfile.open(archive) as tar:
+            members = [m for m in tar.getmembers() if not m.name.lstrip("./").startswith("usr/lib/.build-id")]
+            tar.extractall(dest, members=members, filter="data")
+    except tarfile.TarError as e:
+        raise Error(_("{file} can't be unpacked safely: {error}").format(file=os.path.basename(path), error=e)) from None
     os.remove(archive)
 
 
@@ -158,6 +161,10 @@ def fetch(dest):
         if multilib.download(url, listing):
             with open(listing, encoding="utf-8", errors="replace") as f:
                 found = releases(f.read(), dist)
+        elif not multilib.download(f"{KOJI}/{SOURCE}/", listing):
+            # Not even the package's folder: the Koji is down or has moved,
+            # which mustn't pass for a build that doesn't exist yet.
+            raise Error(_("RPM Fusion's Koji can't be read at {url}.").format(url=f"{KOJI}/{SOURCE}/"))
         if not found:
             raise NotYet(_("RPM Fusion has no build of its video drivers for Mesa {version} on Fedora {fedora} "
                            "yet ({url}). It usually follows Fedora's Mesa within days.").format(
@@ -181,11 +188,11 @@ def fetch(dest):
             if source is None:
                 print(_("RPM Fusion's server no longer has {spec}; downloading it from its Koji.").format(
                     spec=spec), flush=True)
-                if not multilib.from_koji(koji, path, spec):
+                source = multilib.from_koji(koji, path, spec)
+                if source is None:
                     raise Error(_("RPM Fusion has {build}, but neither its server nor its Koji has {spec} "
                                   "({urls}).").format(build=record["build"], spec=spec,
                                                       urls=", ".join(server + list(koji))))
-                source = koji[0]
             try:
                 multilib.verify(path, db)
             except multilib.MultilibError as e:
