@@ -99,6 +99,7 @@ class Files(unittest.TestCase):
         for path in ("/usr/lib64/dri-freeworld", "/usr/lib64/dri-freeworld/radeonsi_drv_video.so",
                      "/usr/lib/dri-freeworld/libgallium-26.2.5.so", "/etc/ld.so.conf.d/mesa-freeworld-x86_64.conf",
                      "/usr/share/licenses/mesa-va-drivers-freeworld/docs/mesa.license",
+                     "/usr/share/metainfo/org.mesa3d.vaapi.freeworld.metainfo.xml",
                      "/usr/lib/.build-id/ab/cdef"):
             self.assertTrue(codecs.allowed(path), path)
         for path in ("/usr/bin/vainfo", "/usr/lib64/libgallium-26.2.5.so", "/etc/profile.d/x.sh",

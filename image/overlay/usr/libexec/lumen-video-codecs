@@ -27,8 +27,8 @@
 # to fetch until they meet again; RPM Fusion's Koji, which keeps every build,
 # refuses anonymous downloads (401, image run 49130673673). rpmkeys checks the
 # package against RPM Fusion's key alone, in an rpm database of its own. The
-# package may only hold files in its driver folders, its ld.so.conf.d file and
-# its licence and documents.
+# package may only hold files in its driver folders, its ld.so.conf.d file, its
+# AppStream description and its licence and documents.
 #
 # Exits 0 when it worked, 1 on an error, 2 on a usage error, and 3 when RPM
 # Fusion has no build of the image's Mesa version.
@@ -54,9 +54,10 @@ KEY = "/usr/share/pki/lumen/RPM-GPG-KEY-rpmfusion-free-fedora-2020"
 MESA = "mesa-dri-drivers"
 PACKAGE = "mesa-va-drivers-freeworld"
 SERVER = "https://download1.rpmfusion.org/free/fedora"
-# Where the package's files may go. Anything else in it stops the fetch.
+# Where the package's files may go. Anything else in it stops the fetch. The
+# metainfo file is its AppStream description, which software centres read.
 ALLOWED = ("/usr/lib64/dri-freeworld", "/usr/lib/dri-freeworld", "/etc/ld.so.conf.d",
-           "/usr/share/licenses", "/usr/share/doc", "/usr/lib/.build-id")
+           "/usr/share/licenses", "/usr/share/doc", "/usr/share/metainfo", "/usr/lib/.build-id")
 # The record of a fetch, in DIR.
 RECORD = "lumen-video-codecs.json"
 
