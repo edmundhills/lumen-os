@@ -17,9 +17,11 @@
 #    (dnf download --resolve), without installing it.
 # 2. Each 32-bit package whose twin the image has at another version is
 #    swapped for the build at the twin's version: from the mirrors if they
-#    still have it, otherwise the copy Fedora signed on Koji, its build system,
-#    which keeps every build. Any upgrade of a package the image has is
-#    dropped.
+#    still have it, otherwise from Koji, Fedora's build system, which keeps
+#    every build. Koji serves the copy Fedora signed for a while; once it has
+#    pruned that copy, the signed file is put back together from the build as
+#    made and the signature header Koji keeps, as Koji's own write-signed-rpm
+#    does. Any upgrade of a package the image has is dropped.
 # 3. rpmkeys checks every file's signature against the keys of the enabled
 #    repositories, which it imports first: neither dnf download nor a local
 #    install checks them. Then dnf installs exactly those files, with every
@@ -52,6 +54,12 @@ from pathlib import Path
 DNF = ["dnf", "--assumeyes", "--setopt=install_weak_deps=False"]
 KOJI = "https://kojipkgs.fedoraproject.org/packages"
 QUERY = "%{NAME} %{ARCH} %{EPOCHNUM}:%{VERSION}-%{RELEASE}\n"
+# An RPM file starts with a 96-byte lead, then the signature header, then the
+# main header and the payload. Every header starts with these 3 bytes and a
+# version byte, 1 (rpm's lib/header.c).
+LEAD_MAGIC = b"\xed\xab\xee\xdb"
+LEAD_SIZE = 96
+HEADER_MAGIC = b"\x8e\xad\xe8\x01"
 
 
 class MultilibError(Exception):
@@ -136,8 +144,65 @@ def key_id(signature):
 
 def koji_url(sourcerpm, key, name, evr, arch="i686"):
     """Where Koji keeps the copy of a build signed with KEY."""
+    return koji_urls(sourcerpm, key, name, evr, arch)[0]
+
+
+def koji_urls(sourcerpm, key, name, evr, arch="i686"):
+    """Where Koji keeps a build: (the copy signed with KEY, the file as built, its signature header for KEY).
+
+    Koji's pathinfo: signed(), rpm() and sighdr(). Fedora's koji-gc prunes the
+    signed copies of builds that newer ones have replaced, but keeps the file
+    as built and the signature header, from which Koji writes the copy again.
+    """
     source, version, release = source_nvr(sourcerpm)
-    return f"{KOJI}/{source}/{version}/{release}/data/signed/{key}/{arch}/{name}-{version_release(evr)}.{arch}.rpm"
+    base = f"{KOJI}/{source}/{version}/{release}"
+    file = f"{name}-{version_release(evr)}.{arch}.rpm"
+    return (f"{base}/data/signed/{key}/{arch}/{file}", f"{base}/{arch}/{file}",
+            f"{base}/data/sigcache/{key}/{arch}/{file}.sig")
+
+
+def header_size(data, offset):
+    """The size of the RPM header at OFFSET in DATA, padded to 8 bytes as the signature header is.
+
+    A header is its magic and 4 reserved bytes, the count of index entries and
+    the size of its data store (4 bytes each, big-endian), 16 bytes per entry,
+    then the store (Maximum RPM, appendix A; Koji's rpm_hdr_size).
+    """
+    if data[offset:offset + 4] != HEADER_MAGIC:
+        raise MultilibError(f"no RPM header at byte {offset}")
+    if len(data) < offset + 16:
+        raise MultilibError(f"the RPM header at byte {offset} is cut short")
+    entries = int.from_bytes(data[offset + 8:offset + 12], "big")
+    store = int.from_bytes(data[offset + 12:offset + 16], "big")
+    size = 16 + 16 * entries + store
+    return size + (8 - size % 8) % 8
+
+
+def splice_signature(built, sighdr):
+    """Return the RPM file BUILT with its signature header replaced by SIGHDR, as Koji's splice_rpm_sighdr does.
+
+    BUILT and SIGHDR are bytes: an RPM file as Koji built it, and a signature
+    header as Koji keeps it, padding included. The result is the signed copy
+    byte for byte. Nothing here is trusted: verify() checks the result's
+    signature against Fedora's key, and it fails unless SIGHDR was made for
+    exactly this file's header.
+    """
+    if built[:4] != LEAD_MAGIC:
+        raise MultilibError("the file Koji served is not an RPM package")
+    old = header_size(built, LEAD_SIZE)
+    if len(sighdr) != header_size(sighdr, 0):
+        raise MultilibError(f"the signature header Koji served is {len(sighdr)} bytes, "
+                            f"not the {header_size(sighdr, 0)} its index says")
+    header = LEAD_SIZE + old
+    if built[header:header + 4] != HEADER_MAGIC:
+        raise MultilibError("the RPM file's main header isn't where its signature header ends")
+    return built[:LEAD_SIZE] + sighdr + built[header:]
+
+
+def download(url, path):
+    """Download URL to PATH; return True if it worked."""
+    return subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3",
+                           "--output", path, url]).returncode == 0
 
 
 def fetch(name, evr, dest, arch="i686", twin=None):
@@ -157,13 +222,28 @@ def fetch(name, evr, dest, arch="i686", twin=None):
     sourcerpm, signature = subprocess.run(
         ["rpm", "--query", "--queryformat", "%{SOURCERPM}\n%{RSAHEADER:pgpsig}\n", twin],
         check=True, capture_output=True, text=True).stdout.splitlines()[:2]
-    url = koji_url(sourcerpm, key_id(signature), name, evr, arch)
-    path = os.path.join(dest, url.rsplit("/", 1)[1])
-    print(f"The mirrors don't have {spec}; downloading it from Koji: {url}", flush=True)
-    if subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3",
-                       "--output", path, url]).returncode != 0:
-        raise MultilibError(f"{spec}, at the version of {twin} in the image, is neither in the mirrors "
-                            f"nor on Koji ({url})")
+    signed, built, sighdr = koji_urls(sourcerpm, key_id(signature), name, evr, arch)
+    path = os.path.join(dest, signed.rsplit("/", 1)[1])
+    print(f"The mirrors don't have {spec}; downloading it from Koji: {signed}", flush=True)
+    if download(signed, path):
+        return path
+    # Koji has pruned the signed copy: put it back together from the file as
+    # built and its signature header. verify() checks the signature after.
+    print(f"Koji has no signed copy of {spec} any more; joining the build {built} "
+          f"with its signature header {sighdr}", flush=True)
+    parts = path + ".built", path + ".sig"
+    try:
+        if not (download(built, parts[0]) and download(sighdr, parts[1])):
+            raise MultilibError(f"{spec}, at the version of {twin} in the image, is neither in the mirrors "
+                                f"nor on Koji ({signed}, or {built} with {sighdr})")
+        with open(parts[0], "rb") as f, open(parts[1], "rb") as g:
+            data = splice_signature(f.read(), g.read())
+    finally:
+        for part in parts:
+            if os.path.exists(part):
+                os.remove(part)
+    with open(path, "wb") as f:
+        f.write(data)
     return path
 
 

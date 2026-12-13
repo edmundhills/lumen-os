@@ -19,6 +19,10 @@ RUN dnf install -y --setopt=install_weak_deps=False \
         # stand-in for ghcr.io.
         docker-distribution \
         git-core \
+        # GnuPG, rpmbuild and rpmsign: image/test_multilib.py builds and signs
+        # a package, as Fedora's are, to check that a signed copy Koji has
+        # pruned is put back together byte for byte.
+        gnupg2 \
         just \
         markdownlint-cli2 \
         # Node's full ICU data. Fedora's Node has only English data built in and
@@ -30,6 +34,8 @@ RUN dnf install -y --setopt=install_weak_deps=False \
         openssl \
         python3 \
         reuse \
+        rpm-build \
+        rpm-sign \
         ShellCheck \
         shfmt \
         # The tool bootc uses to pull images, with the same containers/image
