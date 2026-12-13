@@ -50,9 +50,10 @@ jobs:
           persist-credentials: false
 
       # The lint container's Fedora, from its pin, which has rpm, curl and
-      # Fedora's keys for the releases around it.
+      # Fedora's keys for the releases around it, with Python added.
       - name: Fetch and check
         run: |
           fedora=$(sed -n 's/^FROM //p' tests/lint/Containerfile)
-          podman run --rm --volume "$PWD:/src:ro" --workdir /src "$fedora" \
-            python3 tests/koji/check-koji.py /etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-45-primary
+          podman run --rm --volume "$PWD:/src:ro" --workdir /src "$fedora" bash -c '
+            dnf install --assumeyes --quiet --setopt=install_weak_deps=False python3 >/dev/null &&
+              python3 tests/koji/check-koji.py /etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-45-primary'
