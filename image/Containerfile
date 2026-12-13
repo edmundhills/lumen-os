@@ -45,11 +45,19 @@ FROM quay.io/fedora-ostree-desktops/kinoite:45@sha256:6ac3e1125686dcc9e6e1ec1658
 
 # Install and remove packages. packages.py stops the build if the manifest
 # doesn't match the base image, or if dnf removes a package it doesn't list.
-# Then remove what dnf leaves behind: its lock in /run, and its cache, repo
-# state, log and ldconfig's cache in /var. bootc fills /var only on the first
-# install, so the image keeps nothing there that systemd-tmpfiles doesn't
-# create, and bootc container lint warns about anything else. Kinoite's own
-# /var holds only /var/tmp.
+# Then remove what dnf leaves behind: its cache, repo state, log and
+# ldconfig's cache in /var. bootc fills /var only on the first install, so the
+# image keeps nothing there that systemd-tmpfiles doesn't create, and bootc
+# container lint warns about anything else. Kinoite's own /var holds only
+# /var/tmp.
+#
+# And remove whatever appeared in /run, which only exists at runtime: dnf's
+# lock, and what the packages' scripts make there, which systemd-tmpfiles and
+# the services make at boot. bootc container lint rejects content there. The
+# step names each entry and the package that owns it. When Fedora's updates
+# have moved past the pinned base, the packages Lumen installs can bring newer
+# builds of Kinoite's own, and Plasma Login Manager's scripts then leave
+# /run/plasmalogin (steps 1.10a and 1.14c-1).
 #
 # Only the two files this step reads are mounted. Podman reuses a step only if
 # what it mounts is unchanged, so mounting all of image/ would rerun dnf (about
@@ -63,8 +71,15 @@ FROM quay.io/fedora-ostree-desktops/kinoite:45@sha256:6ac3e1125686dcc9e6e1ec1658
 # that runs Python, and for image/check-image.sh.
 RUN --mount=type=bind,source=image/packages.py,target=/run/lumen/packages.py \
     --mount=type=bind,source=image/packages.toml,target=/run/lumen/packages.toml \
-    PYTHONDONTWRITEBYTECODE=1 python3 /run/lumen/packages.py apply /run/lumen/packages.toml \
-    && rm -rf /run/dnf /var/cache/* /var/lib/dnf /var/log/*
+    before=$(ls -A /run) \
+    && PYTHONDONTWRITEBYTECODE=1 python3 /run/lumen/packages.py apply /run/lumen/packages.toml \
+    && for name in $(ls -A /run); do \
+        if ! printf '%s\n' "$before" | grep -qxF -- "$name"; then \
+            printf 'Removing /run/%s (%s)\n' "$name" "$(rpm --query --file "/run/$name" 2>&1 | paste -sd ' ')"; \
+            rm -rf "/run/${name:?}"; \
+        fi; \
+    done \
+    && rm -rf /var/cache/* /var/lib/dnf /var/log/*
 
 FROM base AS lumen
 
