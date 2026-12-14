@@ -11,8 +11,8 @@
 # newest build of its tag every week and keeps a copy on ghcr.io, as it does for
 # Kinoite (step 1.5b). Moving to a newer Fedora is done by hand, because the
 # nodejs package below names Node's major version.
-# Pinned: Fedora 44, built 2026-12-07.
-FROM registry.fedoraproject.org/fedora:44@sha256:cf8ee9c9b81ace2c8f9d8d61508bbced7deba4c98d683b5635633c2f8c796bf7
+# Pinned: Fedora 44, built 2026-12-14.
+FROM registry.fedoraproject.org/fedora:44@sha256:c96e0cfbbc8d1b1b6822c593382f870d9f76abc98c88d60d16a5a7ec1af7658e
 
 RUN dnf install -y --setopt=install_weak_deps=False \
         # A container registry, which image/test_signatures.py runs as a
