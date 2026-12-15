@@ -440,23 +440,42 @@ windows_apps() {
 }
 
 # lumen-video-codecs can fetch RPM Fusion's video drivers for the image's Mesa
-# (step 1.14c-1, ADR 0025, decision 4): the image's copy of multilib.py is this
-# checkout's, the tools it runs are there, and it can say which Mesa the
-# image has. Downloading needs a network, which the build's checks don't use:
-# CI runs `fetch` in a step of its own.
+# and use them (step 1.14c, ADR 0025, decision 4): the image's copy of
+# multilib.py is this checkout's, the tools it runs are there, it can say which
+# Mesa the image has, and the empty folder it mounts them on is one libva
+# searches before Fedora's drivers, for each architecture the image has Mesa
+# for. Downloading needs a network, which the build's checks don't use: CI
+# fetches them and turns them on in steps of their own.
 video_codecs() {
-  local tool status=0
+  local tool arch lib folder status=0
   if ! cmp -s -- "$here/multilib.py" /usr/libexec/lumen/multilib.py; then
     printf '/usr/libexec/lumen/multilib.py is missing or differs from image/multilib.py\n'
     status=1
   fi
-  for tool in rpm rpmkeys rpm2archive; do
+  for tool in rpm rpmkeys rpm2archive mount umount chcon ldconfig; do
     if ! command -v "$tool" >/dev/null; then
       printf '%s is missing\n' "$tool"
       status=1
     fi
   done
   /usr/libexec/lumen-video-codecs status || status=1
+  while read -r arch; do
+    lib=lib64
+    [[ $arch == x86_64 ]] || lib=lib
+    folder=/usr/$lib/dri-freeworld
+    if [[ ! -d $folder ]]; then
+      printf '%s is missing\n' "$folder"
+      status=1
+    elif [[ -n $(ls -A "$folder") ]]; then
+      printf '%s is not empty:\n' "$folder"
+      ls -A "$folder"
+      status=1
+    fi
+    if ! grep -qaF "$folder:/usr/$lib/dri" /usr/"$lib"/libva.so.2; then
+      printf "The %s libva doesn't search %s before Fedora's drivers\n" "$arch" "$folder"
+      status=1
+    fi
+  done < <(rpm --query --queryformat '%{ARCH}\n' mesa-dri-drivers)
   return "$status"
 }
 
@@ -478,7 +497,7 @@ check "Wine's ntsync driver loads at every start" ntsync
 check "Bottles, Firefox and Haruna come from Flathub after the first start, through flatpak preinstall" first_boot_apps
 check ".exe and .msi files open in Bottles" windows_apps
 check "Video thumbnails come from Flathub's codecs, in a sandbox" video_thumbnails
-check "RPM Fusion's video drivers for the image's Mesa can be fetched on request" video_codecs
+check "RPM Fusion's video drivers for the image's Mesa can be fetched and used on request" video_codecs
 
 printf '\nPassed: %d   Failed: %d\n' "$passes" "$failures"
 ((failures == 0))

@@ -27,6 +27,12 @@ enable lumen-home-snapshots.service
 # The Flatpak apps Lumen comes with, Bottles first (step 1.13)
 enable lumen-flatpak-preinstall.timer
 
+# RPM Fusion's video drivers, for a user who turned them on: used at each start
+# if they match the image's Mesa, and fetched once online if not (step 1.14c).
+# Both do nothing for everyone else
+enable lumen-video-codecs.service
+enable lumen-video-codecs-update.timer
+
 # Power profiles through tuned (docs/architecture.md, Q2)
 enable tuned.service
 enable tuned-ppd.service

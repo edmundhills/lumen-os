@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Lumen OS contributors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# For a user who turned on RPM Fusion's video drivers (lumen-video-codecs on):
+# before the login screen at each start, uses the download if it was made for
+# exactly the image's Mesa. After an update that moved Mesa it isn't, and the
+# image's own drivers stay in use until lumen-video-codecs-update.service has
+# fetched a matching build. If this fails, the login screen comes up all the
+# same, on the image's own drivers.
+#
+# It mounts folders for the whole system to see, so it can't have PrivateTmp=
+# or the other settings that give a service a file system view of its own.
+
+[Unit]
+Description=Use RPM Fusion's video drivers, if they are turned on and match Mesa
+Documentation=https://github.com/edmundhills/lumen-os/blob/main/docs/decisions/0025-codecs.md
+ConditionPathExists=/var/lib/lumen/codecs/on
+RequiresMountsFor=/var/lib/lumen/codecs
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/lumen-video-codecs start
+TimeoutStartSec=60
+
+[Install]
+WantedBy=graphical.target

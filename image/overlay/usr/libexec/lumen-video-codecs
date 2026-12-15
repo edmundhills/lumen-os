@@ -9,17 +9,25 @@
 # docs/decisions/0025-codecs.md, decision 4). Steam's hardware encoding on AMD
 # needs them; Flatpak apps have their own.
 #
-# Usage:
-#   lumen-video-codecs status     say which Mesa the image has, which is the
-#                                 build of RPM Fusion's drivers it needs
+# Usage (on, off, start and update as root):
+#   lumen-video-codecs status     say which Mesa the image has, and whether the
+#                                 drivers are on and in use
+#   lumen-video-codecs on         turn them on for this machine: download the
+#                                 matching build and use it. When there is none
+#                                 yet, the machine keeps Fedora's drivers and
+#                                 looks again by itself
+#   lumen-video-codecs off        turn them off and delete the downloads
+#   lumen-video-codecs start      what lumen-video-codecs.service runs at each
+#                                 start, before the login screen: use the
+#                                 download if it matches the image's Mesa
+#   lumen-video-codecs update     what lumen-video-codecs-update.service runs
+#                                 once online: if they are on and no download
+#                                 matches, fetch one and use it
 #   lumen-video-codecs fetch DIR  download RPM Fusion's mesa-va-drivers-freeworld
 #                                 at exactly the image's Mesa version, for each
 #                                 architecture the image has Mesa for, check its
 #                                 signature with RPM Fusion's key, and unpack it
 #                                 into DIR, which must not exist yet
-#
-# Step 1.14c-2 adds turning them on and off, and the check at each start that
-# turns them off when an update has moved the image's Mesa.
 #
 # The drivers come from RPM Fusion's own server, its updates and then its
 # release, found in their folder listings. It keeps only its newest build, so
@@ -30,13 +38,30 @@
 # package may only hold files in its driver folders, its ld.so.conf.d file, its
 # AppStream description and its licence and documents.
 #
+# Using them means a read-only bind mount of the download's folder over
+# /usr/lib64/dri-freeworld (and /usr/lib/dri-freeworld for 32-bit programs),
+# which Fedora's libva package leaves empty and searches before its own
+# drivers. The package's libgallium must also replace the image's in every
+# program, or one that had already loaded the image's would hand it to the
+# video driver. /etc/ld.so.conf.d/lumen-video-codecs.conf lists the folders, so
+# ldconfig, run while they are mounted, puts that libgallium first.
+#
+# A mount lasts until the next restart, and only a download made for exactly
+# the image's Mesa and architectures is mounted. So after an update that moved
+# Mesa, the image's own drivers are back by themselves: the dynamic linker
+# falls back to /usr/lib64 when a file its cache names isn't there.
+#
 # Exits 0 when it worked, 1 on an error, 2 on a usage error, and 3 when RPM
-# Fusion has no build of the image's Mesa version.
+# Fusion has no build of the image's Mesa version ("on" has then turned them
+# on, but they wait for one).
 
+import contextlib
+import fcntl
 import gettext
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -60,6 +85,12 @@ ALLOWED = ("/usr/lib64/dri-freeworld", "/usr/lib/dri-freeworld", "/etc/ld.so.con
            "/usr/share/licenses", "/usr/share/doc", "/usr/share/metainfo", "/usr/lib/.build-id")
 # The record of a fetch, in DIR.
 RECORD = "lumen-video-codecs.json"
+# Lumen's own state: the file "on" while the user has them turned on, and a
+# folder for each download, named after the image's Mesa it was made for.
+STATE = "/var/lib/lumen/codecs"
+# Where each architecture's drivers are used from, as in the package.
+FOLDERS = {"x86_64": "/usr/lib64/dri-freeworld", "i686": "/usr/lib/dri-freeworld"}
+MOUNTINFO = "/proc/self/mountinfo"
 
 
 class Error(Exception):
@@ -233,18 +264,180 @@ def fetch(dest):
     return record
 
 
+def marker():
+    return os.path.join(STATE, "on")
+
+
+def downloads():
+    return os.path.join(STATE, "drivers")
+
+
+def ready():
+    """The folder of the download made for exactly the image's Mesa and architectures, or None."""
+    version, release, arches = image_mesa()
+    folder = os.path.join(downloads(), f"{version}-{release}")
+    try:
+        with open(os.path.join(folder, RECORD), encoding="utf-8") as f:
+            record = json.load(f)
+        if record["mesa"] != f"{version}-{release}":
+            return None
+        for arch in arches:
+            if not os.path.isfile(folder + FOLDERS[arch] + "/" + record["libgallium"][arch]):
+                return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None  # No download, or not a whole one for this image.
+    return folder
+
+
+def mounted():
+    """The driver folders something is mounted on, once for each mount."""
+    with open(MOUNTINFO, encoding="utf-8") as f:
+        points = [line.split()[4] for line in f]
+    return [p for p in points if p in FOLDERS.values()]
+
+
+def unmount():
+    # Lazily: programs that already loaded the drivers keep them until they end.
+    for folder in reversed(mounted()):
+        subprocess.run(["umount", "--lazy", folder], check=True)
+
+
+def in_cache(folder, library="libgallium-"):
+    """Whether the dynamic linker's cache names LIBRARY, or any libgallium, in FOLDER."""
+    out = subprocess.run(["ldconfig", "--print-cache"], check=True, capture_output=True, text=True).stdout
+    return f"=> {folder}/{library}" in out
+
+
+def label(folder):
+    """Give FOLDER the label of libraries, which confined programs such as the login screen may load."""
+    if os.path.exists("/sys/fs/selinux/enforce"):
+        subprocess.run(["chcon", "--recursive", "--type=lib_t", folder], check=True)
+
+
+def use(folder):
+    """Mount the download in FOLDER over the driver folders, every architecture or none."""
+    version, _release, arches = image_mesa()
+    unmount()
+    label(folder)
+    try:
+        for arch in arches:
+            subprocess.run(["mount", "--options", "bind,ro,nosuid,nodev", folder + FOLDERS[arch], FOLDERS[arch]],
+                           check=True)
+        # The cache outlives restarts, so this runs once for each new Mesa.
+        if not all(in_cache(FOLDERS[arch], f"libgallium-{version}.so") for arch in arches):
+            subprocess.run(["ldconfig"], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        unmount()
+        raise
+
+
+def get():
+    """Download the drivers for the image's Mesa into Lumen's state, and return their folder."""
+    version, release, _arches = image_mesa()
+    folder = os.path.join(downloads(), f"{version}-{release}")
+    os.makedirs(downloads(), exist_ok=True)
+    new = os.path.join(downloads(), ".new")
+    shutil.rmtree(new, ignore_errors=True)  # A download that was cut off.
+    try:
+        fetch(new)
+        os.sync()  # So the rename below never names files a power cut lost.
+        shutil.rmtree(folder, ignore_errors=True)
+        os.rename(new, folder)
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
+    if ready() != folder:
+        raise Error(_("RPM Fusion's package can't be used: it has no libgallium of its own."))
+    # Keep one earlier download, for someone who goes back to the previous system.
+    others = [e.path for e in os.scandir(downloads()) if e.path != folder]
+    for old in sorted(others, key=os.path.getmtime)[:-1]:
+        shutil.rmtree(old, ignore_errors=True)
+    return folder
+
+
+def start():
+    """Use the download that matches the image's Mesa, or else the image's own drivers."""
+    folder = ready() if os.path.exists(marker()) else None
+    if folder:
+        use(folder)
+        print(_("RPM Fusion's video drivers are in use."))
+    else:
+        unmount()
+        print(_("The image's own video drivers are in use."))
+
+
+def turn_on():
+    print(_("This downloads video drivers with H.264, HEVC and VC-1 from RPM Fusion (rpmfusion.org), which Lumen "
+            "doesn't supply or check beyond their signature. In some countries these formats need a patent licence."),
+          flush=True)
+    os.makedirs(STATE, exist_ok=True)
+    with open(marker(), "w", encoding="utf-8"):
+        pass
+    try:
+        if not ready():
+            get()
+        start()
+    except Exception:
+        print(_("The drivers are turned on, but can't be used yet, so this computer keeps the image's own. "
+                "Lumen looks for a matching build again every few hours."), flush=True)
+        raise
+    print(_("Restart Steam, and any other program that should use them."))
+
+
+def turn_off():
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(marker())
+    unmount()
+    if any(in_cache(folder) for folder in FOLDERS.values()):
+        subprocess.run(["ldconfig"], check=True)
+    if os.path.isdir(downloads()):
+        shutil.rmtree(downloads())
+    print(_("RPM Fusion's video drivers are turned off and deleted. Programs already running use them until "
+            "they are restarted."))
+
+
+def update():
+    if os.path.exists(marker()) and not (ready() and mounted()):
+        if not ready():
+            get()
+        start()
+
+
 def status():
     version, release, arches = image_mesa()
     print(_("Mesa in this image: {version}-{release} ({arches})").format(
         version=version, release=release, arches=", ".join(arches)))
     print(_("RPM Fusion's video drivers it needs: {package} {version}").format(package=PACKAGE, version=version))
+    if not os.path.exists(marker()):
+        print(_("RPM Fusion's video drivers are turned off."))
+    elif mounted():
+        print(_("RPM Fusion's video drivers are turned on and in use."))
+    elif ready():
+        print(_("RPM Fusion's video drivers are turned on and downloaded, but not in use. Restart the computer."))
+    else:
+        print(_("RPM Fusion's video drivers are turned on, but there is no download for this Mesa version, so the "
+                "image's own are in use. Lumen looks for one every few hours."))
+
+
+def alone(action):
+    """Run ACTION as root, and not while another of these commands changes the same files."""
+    if os.geteuid() != 0:
+        raise Error(_("Only an administrator can do this. Put sudo in front of the command."))
+    os.makedirs(STATE, exist_ok=True)
+    with open(os.path.join(STATE, "lock"), "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        action()
 
 
 def main(argv):
-    usage = _("Usage: lumen-video-codecs status | fetch DIR")
+    usage = _("Usage: lumen-video-codecs status | on | off | start | update | fetch DIR")
+    changes = {"on": turn_on, "off": turn_off, "start": start, "update": update}
+    os.umask(0o022)  # Everyone must be able to load the drivers, whatever root's umask is.
     try:
         if argv[1:] == ["status"]:
             status()
+            return 0
+        if len(argv) == 2 and argv[1] in changes:
+            alone(changes[argv[1]])
             return 0
         if len(argv) == 3 and argv[1] == "fetch":
             fetch(argv[2])
@@ -253,7 +446,7 @@ def main(argv):
     except NotYet as e:
         print(e, file=sys.stderr)
         return 3
-    except (Error, multilib.MultilibError) as e:
+    except (Error, multilib.MultilibError, OSError) as e:
         print(e, file=sys.stderr)
         return 1
     except subprocess.CalledProcessError as e:

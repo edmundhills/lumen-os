@@ -311,6 +311,110 @@ first_boot_apps() {
   return "$status"
 }
 
+# codecs_state SERVICE-STATE MOUNTS: lumen-video-codecs.service is in this
+# state, and this many driver folders have something mounted on them.
+codecs_state() {
+  local state mounts
+  state=$(systemctl is-active lumen-video-codecs.service)
+  mounts=$(grep -cE ' /usr/lib(64)?/dri-freeworld ' /proc/self/mountinfo)
+  if [[ $state != "$1" || $mounts != "$2" ]]; then
+    printf 'lumen-video-codecs.service is %s, not %s, with %s driver folders mounted, not %s\n' \
+      "$state" "$1" "$mounts" "$2"
+    systemctl status --no-pager --lines=8 lumen-video-codecs.service 2>&1 | head -n 14
+    return 1
+  fi
+}
+
+# gallium_from FOLDER: a program that loads Mesa's libgallium now gets
+# FOLDER's.
+gallium_from() {
+  python3 - "$1" <<'EOF_PYTHON'
+import ctypes, glob, os, sys
+name = os.path.basename(glob.glob("/usr/lib64/libgallium-*.so")[0])
+ctypes.CDLL(name)
+with open("/proc/self/maps") as maps:
+    used = {line.split()[-1] for line in maps if line.rstrip().endswith(name)}
+if used != {f"{sys.argv[1]}/{name}"}:
+    sys.exit(f"{name} comes from {', '.join(sorted(used))}, not {sys.argv[1]}")
+EOF_PYTHON
+}
+
+# RPM Fusion's video drivers are an opt-in (step 1.14c, ADR 0025): on a system
+# that never turned them on, the service is skipped, the timer that would
+# fetch them waits, and programs use the image's Mesa.
+codecs_never_on() {
+  local timer
+  codecs_state inactive 0 || return 1
+  timer=$(systemctl is-active lumen-video-codecs-update.timer)
+  if [[ $timer != active ]]; then
+    printf 'lumen-video-codecs-update.timer is %s, not active\n' "$timer"
+    return 1
+  fi
+  gallium_from /usr/lib64
+}
+
+# Turn them on as "lumen-video-codecs on" leaves them after its download, with
+# a stand-in: the image's own libgallium, as the VM has no network. The next
+# start must use it before the login screen.
+codecs_stand_in() {
+  python3 - <<'EOF_PYTHON' || return 1
+import importlib.machinery, importlib.util, json, os, shutil
+loader = importlib.machinery.SourceFileLoader("codecs", "/usr/libexec/lumen-video-codecs")
+codecs = importlib.util.module_from_spec(importlib.util.spec_from_loader("codecs", loader))
+loader.exec_module(codecs)
+version, release, arches = codecs.image_mesa()
+name = f"libgallium-{version}.so"
+folder = f"{codecs.downloads()}/{version}-{release}"
+for arch in arches:
+    drivers = folder + codecs.FOLDERS[arch]
+    os.makedirs(drivers)
+    shutil.copy(os.path.join(os.path.dirname(codecs.FOLDERS[arch]), name), drivers)
+with open(f"{folder}/{codecs.RECORD}", "w") as f:
+    json.dump({"mesa": f"{version}-{release}", "libgallium": {arch: name for arch in arches}}, f)
+open(codecs.marker(), "w").close()
+EOF_PYTHON
+  /usr/libexec/lumen-video-codecs start && gallium_from /usr/lib64/dri-freeworld
+}
+
+# The start after that: in use before the login screen, for each architecture
+# the image has Mesa for.
+codecs_in_use() {
+  local service manager
+  codecs_state active "$(rpm --query mesa-dri-drivers | wc -l)" || return 1
+  service=$(systemctl show --property=ActiveEnterTimestampMonotonic --value lumen-video-codecs.service)
+  manager=$(systemctl show --property=ExecMainStartTimestampMonotonic --value display-manager.service)
+  if ((service > manager)); then
+    printf 'lumen-video-codecs.service finished after the display manager started (%s, %s)\n' "$service" "$manager"
+    return 1
+  fi
+  gallium_from /usr/lib64/dri-freeworld
+}
+
+# After an update that moved Mesa, the download is for another version: the
+# next start leaves it alone, and programs get the image's Mesa although the
+# dynamic linker's cache still names the other one. The stand-in's record and
+# folder are renamed here rather than the image updated.
+codecs_other_mesa() {
+  local drivers=/var/lib/lumen/codecs/drivers
+  mv "$drivers"/* "$drivers/0.0.1-1" || return 1
+  sed -i 's/"mesa": "[^"]*"/"mesa": "0.0.1-1"/' "$drivers/0.0.1-1/lumen-video-codecs.json"
+  systemctl restart lumen-video-codecs.service
+  codecs_state active 0 && gallium_from /usr/lib64
+}
+
+# Turning them off deletes the download and what the cache says of it.
+codecs_off() {
+  /usr/libexec/lumen-video-codecs off || return 1
+  if [[ -e /var/lib/lumen/codecs/on || -e /var/lib/lumen/codecs/drivers ]] ||
+    ldconfig --print-cache | grep -F /dri-freeworld/; then
+    printf 'Something is left of the video drivers:\n'
+    ls -lR /var/lib/lumen/codecs
+    return 1
+  fi
+  systemctl restart lumen-video-codecs.service
+  codecs_state inactive 0 && gallium_from /usr/lib64
+}
+
 # No SELinux denial since this boot started, in the journal or the audit log,
 # as the ISO's tests check.
 no_denials() {
@@ -352,6 +456,8 @@ if [[ ! -e $STATE ]]; then
   check "No failed units" no_failed_units
   check "Btrfs mounted with zstd compression" btrfs_compression
   check "Wine's ntsync driver: /dev/ntsync, open to anyone" ntsync_device
+  check "RPM Fusion's video drivers are off until someone turns them on" codecs_never_on
+  check "Turned on, with a stand-in for the download, they are in use at once" codecs_stand_in
   check "No SELinux denials" no_denials
   boot_info "First-run screen"
   info "Follows" "$(bootc status --format=json 2>/dev/null | python3 -c 'import json,sys
@@ -386,9 +492,17 @@ if grep -qE '^VARIANT_ID=(gaming-)?nvidia$' /usr/lib/os-release; then
   check "The kernel refuses NVIDIA's module until its key is enrolled" nvidia_refused
 fi
 check "The apps Lumen comes with install once online: the timer waits, and tries again" first_boot_apps
+# Which programs of the login screen run on them, before they are turned off.
+codecs_users=$(grep -lsE '/usr/lib64/dri-freeworld/libgallium' /proc/[0-9]*/maps | while IFS=/ read -r _ _ pid _; do
+  cat "/proc/$pid/comm" 2>/dev/null
+done | sort | uniq -c | sed 's/^ *//' | paste -sd ';' -)
+check "Video drivers that match Mesa are in use before the login screen" codecs_in_use
+check "Video drivers for another Mesa are left alone, and the image's used" codecs_other_mesa
+check "Turning the video drivers off leaves nothing behind" codecs_off
 check "No failed units" no_failed_units
 check "No SELinux denials" no_denials
 boot_info "Login screen"
+info "Programs that used the stand-in video drivers" "$codecs_users"
 info "First-boot apps" "$(systemctl show --property=Result,ConditionResult lumen-flatpak-preinstall.service |
   paste -sd ' ' -)"
 info "Sessions offered" "$(sessions_offered | paste -sd ';' -)"

@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 Lumen OS contributors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# For a user who turned on RPM Fusion's video drivers (lumen-video-codecs on):
+# once online, fetches the build that matches the image's Mesa if there is no
+# download for it yet, and uses it. For everyone else, and with no network in
+# half an hour, the run is skipped, not failed. When RPM Fusion has no matching
+# build (exit status 3), the timer has it look again later.
+#
+# It mounts folders for the whole system to see, so it can't have PrivateTmp=
+# or the other settings that give a service a file system view of its own.
+
+[Unit]
+Description=Fetch RPM Fusion's video drivers for the image's Mesa, if they are turned on
+Documentation=https://github.com/edmundhills/lumen-os/blob/main/docs/decisions/0025-codecs.md
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/test -e /var/lib/lumen/codecs/on
+ExecCondition=/usr/bin/nm-online --quiet --timeout=1800
+ExecStart=/usr/libexec/lumen-video-codecs update
+SuccessExitStatus=3
+Nice=19
+IOSchedulingClass=idle

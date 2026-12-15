@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Lumen OS contributors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Starts lumen-video-codecs-update.service three minutes after each start, and
+# again every three hours. It does nothing unless the user turned RPM Fusion's
+# video drivers on and has no matching download.
+
+[Unit]
+Description=Fetch RPM Fusion's video drivers for the image's Mesa, if they are turned on
+Documentation=https://github.com/edmundhills/lumen-os/blob/main/docs/decisions/0025-codecs.md
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=3h
+
+[Install]
+WantedBy=timers.target

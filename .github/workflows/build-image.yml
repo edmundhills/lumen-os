@@ -317,6 +317,24 @@ jobs:
             exit "$status"
           fi
 
+      # Then turn them on and off in the image, as a user would (step
+      # 1.14c-2): they must load, with RPM Fusion's libgallium, and leave
+      # nothing behind. --privileged, because turning them on mounts folders.
+      # The boot test covers the service and SELinux, with a stand-in.
+      - name: Turn RPM Fusion's video drivers on and off
+        if: inputs.edition == 'lumen' || inputs.edition == 'gaming'
+        continue-on-error: ${{ inputs.publish }}
+        run: |
+          status=0
+          sudo podman run --rm --pull=never --privileged \
+            --volume "$GITHUB_WORKSPACE/tests/video-codecs:/test:ro" \
+            --entrypoint bash "$LOCAL_IMAGE" /test/test-on-off.sh || status=$?
+          if ((status == 3)); then
+            printf "::warning::RPM Fusion's video drivers weren't turned on: it has no build for this image's Mesa.\n"
+          elif ((status != 0)); then
+            exit "$status"
+          fi
+
       # Read the newest build of the edition on ghcr.io, as users would,
       # without logging in. Re-chunking keeps its layer plan once it is
       # re-chunked itself, and the next step measures the update from it.

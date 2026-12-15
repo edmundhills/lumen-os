@@ -170,7 +170,10 @@ LABEL org.opencontainers.image.title="Lumen OS" \
 #      package owns, which change the layer that holds the initramfs; Bottles
 #      in plasma-desktop's kde-mimeapps.list; Firefox and ffmpegthumbs
 #      removed, which moves packages between a few layers. About 365 MiB.
-LABEL org.lumen.one-time-download="1"
+#   2  Step 1.14c-2: two more preset links that no package owns, for
+#      lumen-video-codecs.service and its update timer, which change the layer
+#      that holds the initramfs again.
+LABEL org.lumen.one-time-download="2"
 
 # The gaming edition (step 1.10a, docs/decisions/0019-gaming-edition.md): the
 # lumen image plus Steam, Gamescope, MangoHud, GameMode and the controller udev
