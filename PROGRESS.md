@@ -24,7 +24,13 @@ Claude reads CLAUDE.md automatically, does that step (plus any ➕ steps right a
 
 ## Current step
 
-**1.14c-2**, once the owner has answered how far to go ("Waiting for the owner", item 1); if they choose (c), take the command out instead and close 1.14c. 1.14c-1 is done: `lumen-video-codecs fetch` downloads, checks and unpacks RPM Fusion's video drivers when RPM Fusion's Mesa matches the image's (image runs 49158316963 and 49171383014).
+**1.14c-2**, whose code is written and waits for its CI run. It is on the branch `step-1.14c-2`, which also holds everything on `ccr-d3f590a0-rbcjnh`. **First, at the next session:** if the branch isn't on GitHub yet, push it once the owner says so. Then read its image run:
+
+- `lumen` and `gaming`, step "Turn RPM Fusion's video drivers on and off": every line says PASS. A warning instead means RPM Fusion and the image had different Mesa versions, so the real drivers weren't tried.
+- Every edition's boot test: the five checks about video drivers pass, with no SELinux denials. The line "Programs that used the stand-in video drivers" says which of the login screen's programs loaded them.
+- `lumen`'s update from `dev` is reported but not held to the budget (`org.lumen.one-time-download` went to 2).
+
+If it is green, tick 1.14c-2 and record the run in the history and ADR 0025; the next step is **1.15**. If anything failed, fix that first.
 
 Where things stand (2026-12-15):
 
@@ -35,8 +41,8 @@ Where things stand (2026-12-15):
 
 ## Waiting for the owner
 
-1. **Step 1.14c: how far to go with Steam's hardware encoding on AMD** (notes below, "1.14c", and ADR 0025, Follow-ups). RPM Fusion's server keeps only its newest video drivers and its Koji is closed, so a machine can fetch them only while RPM Fusion's Mesa and the image's are the same version: true on 2026-12-13 (both 26.2.8), often on `dev`, seldom on stable, which lags by weeks. Choose: (a) ship the opt-in with that limit, saying so plainly when there is no match (recommended); (b) build the drivers on the user's machine from Mesa's own source at the image's version, which always matches but takes the machine a while after each Mesa update and several sessions of work; or (c) drop it, so Steam encodes on the CPU on AMD, as on Fedora.
-2. **Merge the branch `ccr-d3f590a0-rbcjnh`** (green in image run 49171383014), and **pull request #9** after pressing "Approve workflows to run" and seeing its checks green. Either order works. Then merge each Monday's bump within the week: a pin a couple of weeks old breaks the build.
+1. **Push the branch `step-1.14c-2`**, or say that Claude may. CI can't test step 1.14c-2 until it is on GitHub.
+2. **Merge `step-1.14c-2`** once its image run is green; it includes `ccr-d3f590a0-rbcjnh` (green in image run 49171383014), which can also be merged by itself before then. And merge **pull request #9** after pressing "Approve workflows to run" and seeing its checks green. Either order works. Then merge each Monday's bump within the week: a pin a couple of weeks old breaks the build.
 3. **1.11a 👤, Lumen's kernel module signing key** ([ADR 0021](docs/decisions/0021-module-signing-key.md), "How the key is made and kept"). Until it exists, the NVIDIA editions are built and tested but not published (steps 1.11c and 1.12c-2).
 4. **Decide how commits get their sign-off.** CONTRIBUTING.md asks for a `Signed-off-by:` line on every commit; Claude never adds one, and pull requests #2 to #8 were merged without. Either sign off before merging (`git rebase --exec 'git commit --amend --no-edit --reset-author --signoff' main`), or say that the rule should change.
 
@@ -79,9 +85,8 @@ Found while doing earlier steps. Read the lines for your step; the history and t
 - **1.11a, 1.11c, 1.12c-2** (the module signing key): [ADR 0021](docs/decisions/0021-module-signing-key.md). Until the key exists, builds sign NVIDIA's modules with a throwaway key, and `publish.yml` sets `publish: false` for the two NVIDIA editions.
 - **1.14c** (ADR 0025, decision 4, and its Follow-ups of 2026-12-13):
   - RPM Fusion's server keeps only its newest Mesa, and its Koji, which keeps every build, answers 401 to anonymous downloads. So `lumen-video-codecs fetch` reads the folder listings of RPM Fusion's server (updates, then the release), takes the newest release of the image's Mesa version that both architectures have, and otherwise exits 3 naming what the server has. CI reports that as a warning.
-  - **Before 1.14c-2, ask the owner** ("Waiting for the owner", item 1). The notes below assume (a).
-  - **1.14c-2**, turning them on: the package's layout is known from image run 49158316963: per architecture, `radeonsi`, `r600`, `nouveau`, `virtio_gpu` and `d3d12` video drivers and its own `libgallium-<version>.so` in `/usr/lib64/dri-freeworld` (`/usr/lib/dri-freeworld` for i686); its `ld.so.conf.d` file and the rest are on that run's summary page. Its libgallium replaces the image's for every program through `ld.so.conf.d` (RPM Fusion's way), so the check at each start must turn the drivers off before the login screen whenever the image's Mesa moved. Choose between a bind mount onto an empty `/usr/lib64/dri-freeworld` (and `/usr/lib/dri-freeworld` on the gaming editions) that the image ships, and a systemd-sysext extension in `/var/lib/extensions`; either way no `LIBVA_DRIVERS_PATH`, which would follow programs into Flatpak sandboxes and break their own drivers. Check in Fedora's `libva` build that it looks in `dri-freeworld` first. The files under `/var` need SELinux labels a confined program may map, `lib_t`. Add `on`, `off` and `status` that says whether they are on, a service at each start, and a timer that fetches a matching build once online for a user who opted in; the boot test checks the service with nothing downloaded and with a stand-in of another Mesa version.
-  - **1.14c-3** 👤 at 1.17: on a PC with AMD graphics, turn them on, then check Steam's Remote Play or game recording encodes in hardware (`vainfo` lists H.264 and HEVC encoding), that the desktop still starts after an update that moves Mesa, and that Firefox's hardware decoding still works.
+  - **1.14c-2**, turning them on: how it works, and why, is in ADR 0025's Follow-up of 2026-12-15. RPM Fusion's packages hold, for each architecture, the `radeonsi`, `r600`, `nouveau`, `virtio_gpu` and `d3d12` video drivers and their own `libgallium-<version>.so`.
+  - **1.14c-3** 👤 at 1.17: on a PC with AMD graphics, turn them on (`sudo /usr/libexec/lumen-video-codecs on`), then check Steam's Remote Play or game recording encodes in hardware (`vainfo` lists H.264 and HEVC encoding), that the desktop still starts after an update that moves Mesa, and that Firefox's hardware decoding still works.
 - **1.17** (acceptance) must also show what CI can't:
   - the first-boot apps downloading once the PC is online, and an `.exe` opening in Bottles;
   - the interim top bar, which nobody has seen yet;
@@ -179,7 +184,7 @@ Found while doing earlier steps. Read the lines for your step; the history and t
   - [x] **1.14b** H.264 and HEVC video thumbnails from Flathub's codecs: `ffmpegthumbs` removed; Lumen's `.thumbnailer` runs the newest freedesktop runtime's `ffmpeg` in `flatpak run --sandbox` with only the file readable; the runtime preinstalled; a CI test with H.264 and HEVC clips.
   - [ ] **1.14c** Steam's hardware encoding on AMD, opt-in on each machine (ADR 0025, decision 4). Split on 2026-12-13:
     - [x] **1.14c-1** `lumen-video-codecs fetch DIR`: RPM Fusion's `mesa-va-drivers-freeworld` at exactly the image's Mesa version, from RPM Fusion's server (its Koji is closed), checked with RPM Fusion's key alone, its files limited to the driver folders, unpacked; when RPM Fusion has another version, it says so. CI runs it in the `lumen` and `gaming` images.
-    - [ ] **1.14c-2** Turning them on and off: `on`, `off`, `status`; the drivers in `/var/lib/lumen/codecs` reach libva and the dynamic linker without `LIBVA_DRIVERS_PATH`; a service at each start, before the login screen, turns them off while the image's Mesa differs; a timer fetches a matching build for a user who opted in. Boot test.
+    - [ ] **1.14c-2** (code written 2026-12-15, waiting for CI) Turning them on and off: `on`, `off`, `status`; the drivers in `/var/lib/lumen/codecs` reach libva and the dynamic linker without `LIBVA_DRIVERS_PATH`; a service at each start, before the login screen, turns them off while the image's Mesa differs; a timer fetches a matching build for a user who opted in. Boot test.
     - [ ] **1.14c-3** 👤 On AMD hardware, at the Phase 1 acceptance (1.17): Steam encodes in hardware, and updates that move Mesa keep the desktop working.
 - [ ] **1.15** Compatibility database v0 in `compat/`: JSON schema, validation test, first 20 entries, ODbL licence file.
 - [ ] **1.16** ⚠️ Nightly CI compatibility job: install and launch freely downloadable Windows apps under the image's Wine, screenshot the window, update each entry's "last tested".
