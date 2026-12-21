@@ -40,8 +40,8 @@ ARG LUMEN_NVIDIA_FROM=lumen
 # made, so the base workflow (.github/workflows/base.yml) moves the pin to the
 # newest build every week through a pull request, rewriting the "Pinned:" line,
 # and keeps a copy of each pinned base on ghcr.io (step 1.5b, ADR 0004).
-# Pinned: Kinoite 45.20261207.0, built 2026-12-07, with KWin 6.8.4, Plasma 6.8.4 and Qt 6.11.2.
-FROM quay.io/fedora-ostree-desktops/kinoite:45@sha256:6ac3e1125686dcc9e6e1ec16584a19cec56eb3f131228787c366404272b9aea3 AS base
+# Pinned: Kinoite 45.20261221.0, built 2026-12-21, with KWin 6.8.4, Plasma 6.8.4 and Qt 6.12.1.
+FROM quay.io/fedora-ostree-desktops/kinoite:45@sha256:bb8afd3a3fa2ee6b62afe67e373df51f52cb3e9993a5a16404edf20a85974874 AS base
 
 # Install and remove packages. packages.py stops the build if the manifest
 # doesn't match the base image, or if dnf removes a package it doesn't list.
